@@ -12,7 +12,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $location = isset($_POST['location']) ? trim($_POST['location']) : null;
     $password = $_POST['password'] ?? '';
     $confirm_password = $_POST['confirm_password'] ?? '';
-    $role     = $_POST['role'] ?? '';
+    
+    // The intended role they clicked (for the admin to review later)
+    $intended_role = $_POST['role'] ?? '';
+    
+    // FORCE the actual role to 'customer' so they can log in immediately
+    $role = 'customer'; 
 
     // Map farmer category to valid values
     $farmer_category_raw = $_POST['farmer_category'] ?? null;
@@ -40,9 +45,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $error = "Password must be at least 6 characters";
     } elseif ($password !== $confirm_password) {
         $error = "Passwords do not match";
-    } elseif (empty($role)) {
-        $error = "Please select a role";
-    } elseif (($role === 'farmer' || $role === 'buyer') && empty($location)) {
+    } elseif (empty($intended_role)) {
+        $error = "Please select the role you want to apply for";
+    } elseif (empty($location)) {
+        // COUNTY IS NOW MANDATORY FOR EVERYONE
         $error = "Please select your county/location";
     } else {
 
@@ -60,13 +66,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $user_id = 'USR' . date('Y') . rand(10000, 99999);
             $password_hash = password_hash($password, PASSWORD_DEFAULT);
 
-            // Set default location for roles that don't need it
-            if ($role === 'driver') {
-                $location = 'Mobile (Nationwide)';
-            } elseif ($role === 'admin') {
-                $location = 'Admin Panel';
-            }
-
             try {
                 $result = db_insert('users', [
                     'user_id'         => $user_id,
@@ -74,23 +73,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'email'           => $email,
                     'phone'           => $phone,
                     'location'        => $location,
+                    'county'          => $location, // Save county for Geo-Fencing
                     'password_hash'   => $password_hash,
-                    'role'            => $role,
+                    'role'            => $role, // Always 'customer'
+                    'intended_role'   => $intended_role, // What they actually want to be
                     'farmer_category' => $farmer_category,
-                    'is_verified'     => ($role === 'admin') ? 1 : 0,
+                    'is_verified'     => 0,
                     'is_active'       => 1,
                     'is_banned'       => 0,
                     'created_at'      => date('Y-m-d H:i:s')
                 ]);
 
                 if ($result) {
-                    $success = "Account created successfully! You can now <a href='login.php'>login here</a>.";
+                    $success = "Account created successfully! You can now <a href='login.php'>login here</a>. An admin will review your account shortly to assign your full role.";
                     $_POST = [];
                 } else {
                     $error = "Registration failed. Please try again.";
                 }
             } catch (PDOException $e) {
-                // Catch UNIQUE constraint violations as a final safety net
                 if ($e->getCode() === '23000') {
                     $error = "That email or phone number is already registered.";
                 } else {
@@ -107,6 +107,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Sign Up - SmartFarmer</title>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
         body {
@@ -177,7 +178,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         .link { text-align: center; margin-top: 20px; }
         a { color: #2e7d32; text-decoration: none; }
         a:hover { text-decoration: underline; }
-        .farmer-category, .location-field { display: none; }
+        .farmer-category { display: none; }
         .info-text {
             font-size: 12px;
             color: #666;
@@ -239,7 +240,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                 <!-- Role Selection -->
                 <div class="form-group">
-                    <label>Select Your Role *</label>
+                    <label>What do you want to do? *</label>
                     <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px;">
                         <div class="role-card" onclick="selectRole('farmer')" id="role-farmer">
                             <input type="radio" name="role" value="farmer" id="radio-farmer" class="role-radio">
@@ -266,18 +267,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             <h4>👨‍🔬 Specialist</h4>
                             <p>Share expert advice</p>
                         </div>
-                        <div class="role-card" onclick="selectRole('admin')" id="role-admin">
-                            <input type="radio" name="role" value="admin" id="radio-admin" class="role-radio">
-                            <h4>👑 Admin</h4>
-                            <p>Platform management</p>
-                        </div>
                     </div>
                 </div>
 
-                <!-- Location Field -->
-                <div class="form-group location-field" id="locationField">
+                <!-- Location Field (NOW ALWAYS VISIBLE) -->
+                <div class="form-group" id="locationField">
                     <label>County/Location *</label>
-                    <select name="location" id="location">
+                    <select name="location" id="location" required>
                         <option value="">Select County</option>
                         <option value="Nairobi">Nairobi</option>
                         <option value="Kiambu">Kiambu</option>
@@ -289,8 +285,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         <option value="Kirinyaga">Kirinyaga</option>
                         <option value="Meru">Meru</option>
                         <option value="Kakamega">Kakamega</option>
+                        <!-- Add the rest of your 47 counties here -->
                     </select>
-                    <div class="info-text" id="locationHelp">Select your primary farming/business location</div>
+                    <div class="info-text" id="locationHelp">Select your primary farming/business location. Your local County Admin will handle your account.</div>
                 </div>
 
                 <!-- Farmer Category -->
@@ -310,15 +307,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 </div>
 
                 <div class="form-group">
-                    <label>Password *</label>
-                    <input type="password" name="password" required minlength="6">
-                    <div class="info-text">Minimum 6 characters</div>
-                </div>
+    <label>Password *</label>
+    <div style="position:relative;">
+        <input type="password" name="password" id="password" required minlength="6" style="padding-right: 40px;">
+        <button type="button" onclick="togglePassword('password', 'toggleIcon1')" style="position:absolute; right:10px; top:50%; transform:translateY(-50%); background:none; border:none; cursor:pointer; color:#666; font-size:1.1rem;">
+            <i class="fas fa-eye" id="toggleIcon1"></i>
+        </button>
+    </div>
+    <div class="info-text">Minimum 6 characters</div>
+</div>
 
                 <div class="form-group">
-                    <label>Confirm Password *</label>
-                    <input type="password" name="confirm_password" required>
-                </div>
+    <label>Confirm Password *</label>
+    <div style="position:relative;">
+        <input type="password" name="confirm_password" id="confirm_password" required style="padding-right: 40px;">
+        <button type="button" onclick="togglePassword('confirm_password', 'toggleIcon2')" style="position:absolute; right:10px; top:50%; transform:translateY(-50%); background:none; border:none; cursor:pointer; color:#666; font-size:1.1rem;">
+            <i class="fas fa-eye" id="toggleIcon2"></i>
+        </button>
+    </div>
+</div>
 
                 <button type="submit">Create Account</button>
             </form>
@@ -337,26 +344,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             document.getElementById(`role-${role}`).classList.add('selected');
             document.getElementById(`radio-${role}`).checked = true;
 
-            const locationField     = document.getElementById('locationField');
             const farmerCategoryDiv = document.getElementById('farmerCategoryDiv');
             const locationHelp      = document.getElementById('locationHelp');
-            const locationSelect    = document.getElementById('location');
 
-            if (role === 'admin' || role === 'driver') {
-                locationField.style.display = 'none';
-                if (locationSelect) locationSelect.required = false;
-            } else {
-                locationField.style.display = 'block';
-                if (locationSelect) locationSelect.required = true;
-                if (role === 'farmer') {
-                    locationHelp.innerHTML = 'Select your county where you do your farming';
-                } else if (role === 'buyer') {
-                    locationHelp.innerHTML = 'Select your county for better local product recommendations';
-                } else {
-                    locationHelp.innerHTML = 'Select your primary location';
-                }
-            }
-
+            // Show/Hide farmer category
             if (role === 'farmer') {
                 farmerCategoryDiv.style.display = 'block';
                 document.getElementById('farmer_category').required = true;
@@ -364,17 +355,39 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 farmerCategoryDiv.style.display = 'none';
                 document.getElementById('farmer_category').required = false;
             }
+
+            // Customize the location text based on role
+            if (role === 'farmer') {
+                locationHelp.innerHTML = 'Select your county where you do your farming. Your local County Admin will handle your account.';
+            } else if (role === 'buyer') {
+                locationHelp.innerHTML = 'Select your county for local product recommendations. Your local County Admin will handle your account.';
+            } else if (role === 'driver') {
+                locationHelp.innerHTML = 'Select the county you primarily operate in. Your local County Admin will handle your account.';
+            } else {
+                locationHelp.innerHTML = 'Select your primary location. Your local County Admin will handle your account.';
+            }
         }
 
         document.addEventListener('DOMContentLoaded', function() {
             const selectedRole = document.querySelector('input[name="role"]:checked');
             if (selectedRole) {
                 selectRole(selectedRole.value);
-            } else {
-                document.getElementById('locationField').style.display = 'none';
-                document.getElementById('farmerCategoryDiv').style.display = 'none';
             }
         });
+    function togglePassword(inputId, iconId) {
+        const input = document.getElementById(inputId);
+        const icon = document.getElementById(iconId);
+        
+        if (input.type === 'password') {
+            input.type = 'text';
+            icon.classList.remove('fa-eye');
+            icon.classList.add('fa-eye-slash');
+        } else {
+            input.type = 'password';
+            icon.classList.remove('fa-eye-slash');
+            icon.classList.add('fa-eye');
+        }
+    }
     </script>
 </body>
 </html>

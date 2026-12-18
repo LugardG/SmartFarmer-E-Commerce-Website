@@ -42,6 +42,9 @@ $_SESSION['last_activity'] = time();
 
 require_once 'db.php';
 
+// Force logout if password was reset elsewhere
+validateSessionToken();
+
 define('APP_NAME', 'SmartFarm Kenya');
 define('APP_VERSION', '2.7.0');
 define('CONTACT_EMAIL', 'machariageorgy@gmail.com');
@@ -329,21 +332,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $error = "🚫 Your account has been <strong>banned</strong>.<br>"
                            . "<small>Reason: {$reason}<br>Banned on: {$bannedAt}<br>"
                            . "Contact <a href='mailto:" . CONTACT_EMAIL . "'>" . CONTACT_EMAIL . "</a> to appeal.</small>";
-                } elseif (isset($user['is_active']) && (int)$user['is_active'] === 0) {
-                    $error = 'Your account has been deactivated. Please contact support.';
-                } elseif ($user['role'] === 'pending') {
-                    $error = '⏳ Your account is <strong>pending role assignment</strong>.<br>'
-                           . "<small>An administrator will assign your role shortly. Please try again later or contact <a href='mailto:" . CONTACT_EMAIL . "'>" . CONTACT_EMAIL . "</a>.</small>";
-                } elseif (!password_verify($password, $user['password_hash'])) {
+                        } elseif (!isset($user['is_active']) || (int)$user['is_active'] !== 1) {
+            $error = 'This account has been deleted or deactivated. If you believe this is an error, please contact support.';
+        } elseif (!password_verify($password, $user['password_hash'])) {
                     $error = 'Invalid password. Please try again.';
                 } elseif ($__maintenanceOn && !in_array($user['role'], ['admin', 'super_admin'], true)) {
                     $error = "🔧 The system is currently under <strong>maintenance</strong>.<br>"
                            . "<small>Only administrators can sign in right now.<br>"
                            . "Please try again later or <a href='index.php'>return to the home page</a>.</small>";
-                } else {
+                                } else {
                     $_SESSION = [];
                     session_regenerate_id(true);
 
+                    // 1. Generate a new session token
+                    $newSessionToken = bin2hex(random_bytes(32));
+                    
+                    // 2. Save it to the database AND update last_login
+                    db_exec("UPDATE users SET last_login = NOW(), session_token = ? WHERE id = ?", [$newSessionToken, $user['id']]);
+
+                    // 3. Set session variables
                     $_SESSION['user'] = [
                         'id'       => (int)$user['id'],
                         'name'     => $user['name'],
@@ -358,9 +365,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $_SESSION['user_role']  = $user['role'];
                     $_SESSION['login_time'] = time();
                     $_SESSION['last_activity'] = time();
+                    
+                    // 4. Store the token in the session
+                    $_SESSION['session_token'] = $newSessionToken;
 
-                    db_query("UPDATE users SET last_login = NOW() WHERE id = ?", [$user['id']]);
-
+                    
                     $redirect  = $postRedirect ?: $redirectParam;
                     $articleId = $postRedirectId ?: $redirectId;
                     if ($redirect === 'article_pdf' && $articleId) {
@@ -1492,11 +1501,21 @@ $articles = db_get_rows($articlesSql, $articlesParams);
             </div>
             <div class="form-group">
                 <label>Password</label>
-                <input type="password" name="password" id="signupPassword" required minlength="6" placeholder="Minimum 6 characters">
+                <div style="position:relative;">
+                    <input type="password" name="password" id="password" required minlength="6" style="padding-right:40px;">
+                    <button type="button" onclick="togglePassword('password')" style="position:absolute; right:10px; top:50%; transform:translateY(-50%); background:none; border:none; cursor:pointer; width:auto; padding:0;">
+                        <i class="fas fa-eye" id="password-icon" style="color:#666;"></i>
+                    </button>
+                </div>
             </div>
             <div class="form-group">
                 <label>Confirm Password</label>
-                <input type="password" name="confirm_password" id="signupConfirmPassword" required minlength="6" placeholder="Re-enter your password">
+                <div style="position:relative;">
+                    <input type="password" name="confirm_password" id="confirm_password" required minlength="6" style="padding-right:40px;">
+                    <button type="button" onclick="togglePassword('confirm_password')" style="position:absolute; right:10px; top:50%; transform:translateY(-50%); background:none; border:none; cursor:pointer; width:auto; padding:0;">
+                         <i class="fas fa-eye" id="confirm_password-icon" style="color:#666;"></i>
+                    </button>
+                </div>
                 <small id="passwordMatchMsg" style="display:none;font-size:0.8rem;margin-top:0.35rem"></small>
             </div>
             <!-- Role selector intentionally removed — administrator assigns roles -->
@@ -1521,22 +1540,35 @@ $articles = db_get_rows($articlesSql, $articlesParams);
         <?php if($error) echo showMsg($error,'error'); ?>
 
         <form method="POST">
-            <input type="hidden" name="action" value="login">
-            <input type="hidden" name="redirect" value="<?=htmlspecialchars($redirectParam)?>">
-            <input type="hidden" name="redirect_id" value="<?=htmlspecialchars($redirectId)?>">
-            <div class="form-group">
-                <label>Email, Phone or Full Name</label>
-                <input type="text" name="name" required placeholder="e.g., john@example.com or 0712345678" value="<?=htmlspecialchars($_POST['name'] ?? '')?>">
-            </div>
-            <div class="form-group">
-                <label>Password</label>
-                <input type="password" name="password" required placeholder="Enter your password">
-            </div>
-            <button type="submit" class="btn btn-primary btn-block" style="margin-top:1rem">
-                <i class="fas fa-sign-in-alt"></i> Log In
-            </button>
-            <p style="text-align:center;margin-top:1.5rem;font-size:0.9rem;color:var(--text-muted)">Don't have an account? <a href="<?=$signupUrl?>" style="color:var(--p);font-weight:600;text-decoration:none">Sign up free</a></p>
-        </form>
+    <input type="hidden" name="action" value="login">
+    <input type="hidden" name="redirect" value="<?=htmlspecialchars($redirectParam)?>">
+    <input type="hidden" name="redirect_id" value="<?=htmlspecialchars($redirectId)?>">
+
+    <div class="form-group">
+        <label>Email, Phone or Full Name</label>
+        <input type="text" name="name" required placeholder="e.g., john@example.com or 0712345678" value="<?=htmlspecialchars($_POST['name'] ?? '')?>">
+    </div>
+
+    <div class="form-group">
+        <label>Password</label>
+        <input type="password" name="password" required placeholder="Enter your password">
+    </div>
+
+    <div style="text-align:right; margin-top:-8px; margin-bottom:12px;">
+        <a href="forgot_password.php" style="font-size:13px; color:var(--p); font-weight:600; text-decoration:none;">
+            Forgot password?
+        </a>
+    </div>
+
+    <button type="submit" class="btn btn-primary btn-block" style="margin-top:1rem">
+        <i class="fas fa-sign-in-alt"></i> Log In
+    </button>
+
+    <p style="text-align:center;margin-top:1.5rem;font-size:0.9rem;color:var(--text-muted)">
+        Don't have an account? 
+        <a href="<?=$signupUrl?>" style="color:var(--p);font-weight:600;text-decoration:none">Sign up free</a>
+    </p>
+</form>
     </div>
 
     <?php elseif($page==='marketplace'): ?>
@@ -2062,6 +2094,21 @@ if(document.getElementById('mpg')){
         displayMP(sortFR(PD));
     }
 }
+
+function togglePassword(fieldId) {
+    const field = document.getElementById(fieldId);
+    const icon = document.getElementById(fieldId + '-icon');
+    if (field.type === 'password') {
+        field.type = 'text';
+        icon.classList.remove('fa-eye');
+        icon.classList.add('fa-eye-slash');
+    } else {
+        field.type = 'password';
+        icon.classList.remove('fa-eye-slash');
+        icon.classList.add('fa-eye');
+    }
+}
+
 </script>
 </body>
-</html>
+</html

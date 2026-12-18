@@ -9,9 +9,9 @@ if (file_exists(__DIR__ . '/maintenance_gate.php')) {
 }
 
 // ============================================================
-// INACTIVITY GUARD — 30 minutes (matches dashboard.php)
+// INACTIVITY GUARD — 4 minutes
 // ============================================================
-$timeout = 240; // 4 minutes inactivity timeout
+$timeout = 240;
 if (isset($_SESSION['last_activity']) && (time() - $_SESSION['last_activity'] > $timeout)) {
     $_SESSION = [];
     session_destroy();
@@ -40,14 +40,14 @@ if (!isset($_SESSION['user']['id'])) {
 }
 
 // ============================================================
-// FETCH FRESH USER FROM DB (so password_hash, created_at, verification_status, etc. are all present)
+// FETCH FRESH USER FROM DB
 // ============================================================
 $userId = (int)$_SESSION['user']['id'];
 
-// Only include columns that actually exist, so missing columns don't blow up
+// ✅ Added 'trust_score' to the column list
 $cols = [
-    'id','user_id','name','role','location','phone','email','password_hash',
-    'is_active','verification_status','created_at',
+    'id','name','role','location','phone','email','password_hash',
+    'is_active','verification_status','created_at','trust_score',
     'profile_image','bio','sub_county','ward','farm_size','years_experience',
     'farmer_category'
 ];
@@ -64,7 +64,7 @@ if (!$user || (int)$user['is_active'] !== 1) {
     exit;
 }
 
-// Keep session user in sync with the canonical dashboard.php shape
+// Keep session user in sync
 $_SESSION['user'] = [
     'id'       => (int)$user['id'],
     'name'     => $user['name'],
@@ -76,7 +76,7 @@ $_SESSION['user'] = [
 unset($_SESSION['user_id'], $_SESSION['user_role'], $_SESSION['user_name'], $_SESSION['user_location'], $_SESSION['user_phone']);
 
 // ============================================================
-// Shims in case other code in this file calls the old helpers
+// Shims
 // ============================================================
 if (!function_exists('getCurrentUser')) {
     function getCurrentUser() {
@@ -92,7 +92,6 @@ $error = '';
 $isDriver = ($user['role'] === 'driver');
 $driverData = null;
 if ($isDriver) {
-    // Auto-create driver row if missing (matches dashboard.php behaviour)
     $driverData = db_get_row("SELECT * FROM drivers WHERE user_id = ?", [$user['id']]);
     if (!$driverData) {
         try {
@@ -109,7 +108,6 @@ if ($isDriver) {
         $driverData = db_get_row("SELECT * FROM drivers WHERE user_id = ?", [$user['id']]);
     }
 
-    // Ensure the newer driver columns exist (mirrors dashboard.php migrations)
     try {
         $dcols = db_get_rows("SHOW COLUMNS FROM drivers");
         $dcolNames = array_column($dcols, 'Field');
@@ -136,7 +134,6 @@ if ($isDriver) {
     } catch (Exception $e) {}
 }
 
-// Vehicle fuel defaults — used for hints + fallbacks
 function vfd($type) {
     $s = [
         'motorcycle' => ['kmpl'=>45.0, 'label'=>'Motorcycle (boda)'],
@@ -180,7 +177,6 @@ try {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
 } catch (Exception $e) {}
 
-// Add document columns if missing
 try {
     $cols = db_get_rows("SHOW COLUMNS FROM identity_change_requests");
     $colNames = array_column($cols, 'Field');
@@ -195,7 +191,6 @@ try {
     }
 } catch (Exception $e) {}
 
-// Ensure notifications table has action_url/category (optional migration)
 try {
     $ncols = db_get_rows("SHOW COLUMNS FROM notifications");
     $ncolNames = array_column($ncols, 'Field');
@@ -236,7 +231,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 } elseif ($file['size'] > $maxSize) {
                     $error = "Photo must be under 2MB.";
                 } else {
-                    // Absolute path on disk — always use __DIR__ so it resolves to /SmartFarmer/uploads/profiles
                     $uploadDir = __DIR__ . '/uploads/profiles';
                     if (!is_dir($uploadDir)) {
                         if (!@mkdir($uploadDir, 0755, true) && !is_dir($uploadDir)) {
@@ -250,13 +244,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         } else {
                             $filename     = 'PROFILE_' . $user['id'] . '_' . time() . '.' . $ext;
                             $absolutePath = $uploadDir . '/' . $filename;
-                            $relativePath = 'uploads/profiles/' . $filename;   // no leading slash
+                            $relativePath = 'uploads/profiles/' . $filename;
 
                             if (!move_uploaded_file($file['tmp_name'], $absolutePath)) {
                                 $error = "Failed to upload photo. Please try again.";
                                 error_log("profile.php avatar upload failed: " . ($file['error'] ?? 'unknown') . " src={$file['tmp_name']} dst={$absolutePath}");
                             } else {
-                                // Delete old avatar if it exists and is inside /uploads/profiles
                                 if (!empty($user['profile_image'])) {
                                     $old = __DIR__ . '/' . ltrim($user['profile_image'], '/');
                                     $oldReal = realpath($old);
@@ -274,12 +267,28 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
             }
 
+            // ✅ CORRECTED: recalc once, re-fetch user once, no $order references
             if (!$error && !empty($updateData)) {
                 $result = db_update('users', $updateData, 'id = ?', [$user['id']]);
                 if ($result !== false) {
+                    // 1. Recalculate trust score (profile completion may have changed)
+                    require_once 'trust_engine.php';
+                    calculateUserTrustScore((int)$user['id']);
+
+                    // 2. Re-fetch the full user row so trust_score + new fields are fresh
+                    $user = db_get_row("SELECT * FROM users WHERE id = ?", [$user['id']]);
+
+                    // 3. Refresh the session shape
+                    $_SESSION['user'] = [
+                        'id'       => (int)$user['id'],
+                        'name'     => $user['name'],
+                        'role'     => $user['role'],
+                        'location' => $user['location'] ?? 'Nairobi',
+                        'phone'    => $user['phone'] ?? '',
+                        'email'    => $user['email'] ?? '',
+                    ];
+
                     $message = "Profile updated successfully!";
-                    $user = getCurrentUser();
-                    $_SESSION['user'] = $user;
                 } else {
                     $error = "Failed to update profile.";
                 }
@@ -304,55 +313,54 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $error = "Current password is incorrect.";
             }
         }
-// ---------- UPDATE DRIVER PROFILE (vehicle + license) ----------
-if (isset($_POST['update_driver']) && $isDriver && $driverData) {
-    $updates = [
-        'vehicle_type'          => $_POST['vehicle_type'] ?? 'motorcycle',
-        'vehicle_plate'         => strtoupper(trim($_POST['vehicle_plate'] ?? '')),
-        'vehicle_make'          => trim($_POST['vehicle_make'] ?? ''),
-        'vehicle_model'         => trim($_POST['vehicle_model'] ?? ''),
-        'vehicle_year'          => !empty($_POST['vehicle_year']) ? (int)$_POST['vehicle_year'] : null,
-        'fuel_consumption_kmpl' => !empty($_POST['fuel_consumption_kmpl']) ? (float)$_POST['fuel_consumption_kmpl'] : null,
-        'fuel_price_per_litre'  => !empty($_POST['fuel_price_per_litre']) ? (float)$_POST['fuel_price_per_litre'] : null,
-        'license_number'        => trim($_POST['license_number'] ?? ''),
-    ];
 
-    // Driver can toggle their own availability
-    if (isset($_POST['is_available'])) {
-        $updates['is_available'] = ((int)$_POST['is_available']) ? 1 : 0;
-    }
+        // ---------- UPDATE DRIVER PROFILE ----------
+        if (isset($_POST['update_driver']) && $isDriver && $driverData) {
+            $updates = [
+                'vehicle_type'          => $_POST['vehicle_type'] ?? 'motorcycle',
+                'vehicle_plate'         => strtoupper(trim($_POST['vehicle_plate'] ?? '')),
+                'vehicle_make'          => trim($_POST['vehicle_make'] ?? ''),
+                'vehicle_model'         => trim($_POST['vehicle_model'] ?? ''),
+                'vehicle_year'          => !empty($_POST['vehicle_year']) ? (int)$_POST['vehicle_year'] : null,
+                'fuel_consumption_kmpl' => !empty($_POST['fuel_consumption_kmpl']) ? (float)$_POST['fuel_consumption_kmpl'] : null,
+                'fuel_price_per_litre'  => !empty($_POST['fuel_price_per_litre']) ? (float)$_POST['fuel_price_per_litre'] : null,
+                'license_number'        => trim($_POST['license_number'] ?? ''),
+            ];
 
-    // Light validation
-    if ($updates['vehicle_year'] && ($updates['vehicle_year'] < 1980 || $updates['vehicle_year'] > (int)date('Y') + 1)) {
-        $error = "Vehicle year looks invalid.";
-    } elseif ($updates['fuel_consumption_kmpl'] !== null && $updates['fuel_consumption_kmpl'] <= 0) {
-        $error = "Fuel consumption must be greater than 0.";
-    } elseif ($updates['fuel_price_per_litre'] !== null && $updates['fuel_price_per_litre'] < 0) {
-        $error = "Fuel price cannot be negative.";
-    } else {
-        $ok = db_update('drivers', $updates, 'id = ?', [$driverData['id']]);
-        if ($ok !== false) {
-            $message = "Vehicle profile updated successfully!";
-            $driverData = db_get_row("SELECT * FROM drivers WHERE user_id = ?", [$user['id']]);
+            if (isset($_POST['is_available'])) {
+                $updates['is_available'] = ((int)$_POST['is_available']) ? 1 : 0;
+            }
 
-            // Audit
-            try {
-                db_insert('audit_logs', [
-                    'log_id' => 'LOG' . date('YmdHis') . rand(100, 999),
-                    'user_id' => $user['id'],
-                    'action' => 'driver_profile_updated',
-                    'entity_type' => 'driver',
-                    'entity_id' => $driverData['id'],
-                    'details' => "Driver updated vehicle profile: {$updates['vehicle_type']} {$updates['vehicle_plate']}",
-                    'ip_address' => $_SERVER['REMOTE_ADDR'] ?? '127.0.0.1',
-                    'created_at' => date('Y-m-d H:i:s')
-                ]);
-            } catch (Exception $e) {}
-        } else {
-            $error = "Failed to update vehicle profile.";
+            if ($updates['vehicle_year'] && ($updates['vehicle_year'] < 1980 || $updates['vehicle_year'] > (int)date('Y') + 1)) {
+                $error = "Vehicle year looks invalid.";
+            } elseif ($updates['fuel_consumption_kmpl'] !== null && $updates['fuel_consumption_kmpl'] <= 0) {
+                $error = "Fuel consumption must be greater than 0.";
+            } elseif ($updates['fuel_price_per_litre'] !== null && $updates['fuel_price_per_litre'] < 0) {
+                $error = "Fuel price cannot be negative.";
+            } else {
+                $ok = db_update('drivers', $updates, 'id = ?', [$driverData['id']]);
+                if ($ok !== false) {
+                    $message = "Vehicle profile updated successfully!";
+                    $driverData = db_get_row("SELECT * FROM drivers WHERE user_id = ?", [$user['id']]);
+
+                    try {
+                        db_insert('audit_logs', [
+                            'log_id' => 'LOG' . date('YmdHis') . rand(100, 999),
+                            'user_id' => $user['id'],
+                            'action' => 'driver_profile_updated',
+                            'entity_type' => 'driver',
+                            'entity_id' => $driverData['id'],
+                            'details' => "Driver updated vehicle profile: {$updates['vehicle_type']} {$updates['vehicle_plate']}",
+                            'ip_address' => $_SERVER['REMOTE_ADDR'] ?? '127.0.0.1',
+                            'created_at' => date('Y-m-d H:i:s')
+                        ]);
+                    } catch (Exception $e) {}
+                } else {
+                    $error = "Failed to update vehicle profile.";
+                }
+            }
         }
-    }
-}
+
         // ---------- REQUEST IDENTITY CHANGE (with document) ----------
         if (isset($_POST['request_identity_change'])) {
             $field = $_POST['field'] ?? '';
@@ -385,7 +393,6 @@ if (isset($_POST['update_driver']) && $isDriver && $driverData) {
                 } elseif ($file['size'] > $maxSize) {
                     $uploadError = "Document must be under 5MB.";
                 } else {
-                    // Absolute path on disk — always use __DIR__ so it resolves to /SmartFarmer/uploads/identity_docs
                     $uploadDir = __DIR__ . '/uploads/identity_docs';
                     if (!is_dir($uploadDir)) {
                         if (!@mkdir($uploadDir, 0755, true) && !is_dir($uploadDir)) {
@@ -404,7 +411,6 @@ if (isset($_POST['update_driver']) && $isDriver && $driverData) {
                                 $uploadError = "Failed to save document on server. Please try again.";
                                 error_log("profile.php identity doc upload failed: " . ($file['error'] ?? 'unknown') . " src={$file['tmp_name']} dst={$absolutePath}");
                             } else {
-                                // Relative path (no leading slash) — this is what gets stored in DB
                                 $dest = 'uploads/identity_docs/' . $filename;
                                 @chmod($absolutePath, 0644);
                             }
@@ -433,7 +439,6 @@ if (isset($_POST['update_driver']) && $isDriver && $driverData) {
                         'created_at' => date('Y-m-d H:i:s')
                     ]);
 
-                    // Notify admins
                     $admins = db_get_rows("SELECT id FROM users WHERE role IN ('admin','super_admin')");
                     foreach ($admins as $admin) {
                         try {
@@ -465,7 +470,6 @@ if (isset($_POST['update_driver']) && $isDriver && $driverData) {
                         ]);
                     } catch (Exception $e) {}
 
-                    // Confirm to user
                     try {
                         db_insert('notifications', [
                             'notification_id' => 'NOT' . date('Ymd') . rand(1000, 9999),
@@ -515,20 +519,17 @@ try {
     $pendingRequests = db_get_rows("SELECT * FROM identity_change_requests WHERE user_id = ? AND status = 'pending' ORDER BY created_at DESC", [$user['id']]);
 } catch (Exception $e) {}
 
-// Past decisions (approved/rejected) for quick reference
 $pastRequests = [];
 try {
     $pastRequests = db_get_rows("SELECT * FROM identity_change_requests WHERE user_id = ? AND status IN ('approved','rejected') ORDER BY reviewed_at DESC LIMIT 5", [$user['id']]);
 } catch (Exception $e) {}
 
 // ============ PROFILE STATS ============
-// Products Listed — products the user is actively selling
 $total_products = (int) db_get_value(
     "SELECT COUNT(*) FROM products WHERE seller_id = ?", 
     [$user['id']]
 ) ?: 0;
 
-// Orders Received — the user (as a buyer) has actually received and released
 $total_orders_as_seller = (int) db_get_value(
     "SELECT COUNT(*) FROM orders 
      WHERE buyer_id = ? 
@@ -536,31 +537,26 @@ $total_orders_as_seller = (int) db_get_value(
     [$user['id']]
 ) ?: 0;
 
-// Orders Placed — all orders the user placed as a buyer (any status)
 $total_orders_as_buyer = (int) db_get_value(
     "SELECT COUNT(*) FROM orders WHERE buyer_id = ?", 
     [$user['id']]
 ) ?: 0;
 
-// Reviews — reviews this user has written (their contribution)
 $total_reviews = (int) db_get_value(
     "SELECT COUNT(*) FROM user_ratings WHERE rater_user_id = ?", 
     [$user['id']]
 ) ?: 0;
 
-// Reviews About Me — reviews OTHERS wrote about this user (their reputation)
 $total_reviews_about_me = (int) db_get_value(
     "SELECT COUNT(*) FROM user_ratings WHERE rated_user_id = ?", 
     [$user['id']]
 ) ?: 0;
 
-// Average rating of this user (0 if no reviews yet)
 $avg_rating_about_me = (float) db_get_value(
     "SELECT COALESCE(AVG(rating),0) FROM user_ratings WHERE rated_user_id = ?", 
     [$user['id']]
 ) ?: 0;
 
-// Driver-specific stats
 $driver_completed_trips  = 0;
 $driver_total_earnings   = 0;
 $driver_total_km         = 0;
@@ -1284,7 +1280,6 @@ function closeIdentityModal() {
         const spec = specs[vType.value] || specs.motorcycle;
         if (nameSpan) nameSpan.textContent = spec.label;
 
-        // Auto-fill kmpl if the user hasn't manually set it, or on vehicle switch
         if (!skipValue) {
             kmplIn.value = spec.kmpl;
             kmplIn.dataset.autofilled = '1';
@@ -1296,12 +1291,10 @@ function closeIdentityModal() {
 
     vType.addEventListener('change', () => refresh(false));
 
-    // If driver edits kmpl manually, stop auto-overwriting
     kmplIn.addEventListener('input', function () {
         this.dataset.autofilled = '0';
     });
 
-    // Initial render — don't overwrite the server value
     refresh(true);
 })();
 </script>

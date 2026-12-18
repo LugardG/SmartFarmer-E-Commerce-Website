@@ -30,6 +30,17 @@ $userName = $dbUser['name'];
 $userEmail = $dbUser['email'];
 $currentStatus = $dbUser['verification_status'] ?? 'unverified';
 
+// FIX: If the status is 'pending', make sure a real request exists in the kyc_requests table.
+if ($currentStatus === 'pending') {
+    $hasRealRequest = db_get_row("SELECT id FROM kyc_requests WHERE user_id = ? AND status = 'pending' AND document_front_path IS NOT NULL AND document_front_path != ''", [$userId]);
+    
+    if (!$hasRealRequest) {
+        // The user is marked pending but never uploaded anything. Reset them so they see the form.
+        db_update('users', ['verification_status' => 'unverified'], 'id = ?', [$userId]);
+        $currentStatus = 'unverified';
+    }
+}
+
 $success = $error = '';
 
 // ============================================================
@@ -71,7 +82,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $hasError = false;
 
             // Helper function to process upload
-            $processUpload = function($fileKey, $prefix) use ($uploadDir, $maxSize, $allowedMimes) {
+            $processUpload = function($fileKey, $prefix, $subFolder) use ($maxSize, $allowedMimes) {
                 if (empty($_FILES[$fileKey]['name']) || ($_FILES[$fileKey]['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_NO_FILE) {
                     return null; // Optional file
                 }
@@ -92,18 +103,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                 $ext = $allowedMimes[$mime];
                 $filename = $prefix . '_' . bin2hex(random_bytes(6)) . '.' . $ext;
+                
+                // Create the specific subfolder (front, back, or selfies)
+                $uploadDir = __DIR__ . '/uploads/kyc/' . $subFolder . '/';
+                if (!is_dir($uploadDir)) {
+                    @mkdir($uploadDir, 0755, true);
+                }
+
                 $destPath = $uploadDir . $filename;
 
                 if (!move_uploaded_file($file['tmp_name'], $destPath)) {
                     return ['error' => "Could not save {$prefix}. Check folder permissions."];
                 }
 
-                // Return relative path for DB
-                return 'uploads/kyc/' . $filename;
+                // Return relative path for DB (e.g., uploads/kyc/front/front_123.jpg)
+                return 'uploads/kyc/' . $subFolder . '/' . $filename;
             };
 
             // 1. Front Document (Required)
-            $frontPath = $processUpload('document_front', 'front');
+            $frontPath = $processUpload('document_front', 'front', 'front');
             if (is_array($frontPath) && isset($frontPath['error'])) {
                 $error = "❌ " . $frontPath['error'];
                 $hasError = true;
@@ -112,7 +130,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             // 2. Back Document (Optional)
             $backPath = null;
             if (!$hasError) {
-                $res = $processUpload('document_back', 'back');
+                $res = $processUpload('document_back', 'back', 'back');
                 if (is_array($res) && isset($res['error'])) {
                     $error = "❌ " . $res['error'];
                     $hasError = true;
@@ -124,7 +142,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             // 3. Selfie (Optional but recommended)
             $selfiePath = null;
             if (!$hasError) {
-                $res = $processUpload('selfie', 'selfie');
+                $res = $processUpload('selfie', 'selfie', 'selfie');
                 if (is_array($res) && isset($res['error'])) {
                     $error = "❌ " . $res['error'];
                     $hasError = true;

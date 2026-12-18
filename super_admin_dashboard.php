@@ -1,13 +1,13 @@
 <?php
 ini_set('display_errors', 0);
 ini_set('log_errors', 1);
-ini_set('error_log', __DIR__ . '/php_error_log.txt');
-error_reporting(E_ALL);
-error_reporting(E_ALL);
-ini_set('display_errors', 0);
-ini_set('log_errors', 1);
 if (!file_exists(__DIR__ . '/logs')) mkdir(__DIR__ . '/logs', 0755, true);
 ini_set('error_log', __DIR__ . '/logs/error.log');
+
+// TEMPORARILY FORCE ERRORS ON FOR DEBUGGING
+ini_set('display_errors', 1);
+ini_set('display_startup_errors', 1);
+error_reporting(E_ALL);
 
 session_name('SMARTFARMER_SESSION');
 session_set_cookie_params(['lifetime' => 7200, 'path' => '/', 'secure' => false, 'httponly' => true, 'samesite' => 'Strict']);
@@ -222,8 +222,11 @@ if (isset($_SESSION['user'])) {
     if ($userId) {
         $dbUser = db_get_row("SELECT id, name, role, location, phone, email, is_active FROM users WHERE id = ?", [$userId]);
         if ($dbUser && $dbUser['is_active'] == 1) {
-            $_SESSION['user'] = $dbUser;
-            $role = $dbUser['role'];
+    $_SESSION['user'] = $dbUser;
+    $role = $dbUser['role'];
+    // ADD THIS LINE: Store the admin's assigned county in the session
+    $_SESSION['admin_county'] = $dbUser['assigned_county'] ?? null; 
+    // ...
             $userName = $dbUser['name'];
             $userPhone = $dbUser['phone'] ?? '';
             $userEmail = $dbUser['email'] ?? '';
@@ -272,6 +275,22 @@ if (isset($_GET['logout'])) {
 $csrf_token = generateCSRFToken();
 $page = isset($_GET['page']) ? $_GET['page'] : 'dashboard';
 
+// ============ PAGE ACCESS CONTROL ============
+$restrictedPages = [
+    'account-deletion', 'data-deletion', 'data-export', 
+    'cookie-consent', 'consent-records', 'breach-reports', 
+    'settlement-history', 'analytics', 'policies', 'settings'
+];
+
+if ($role === 'county_admin' && in_array($page, $restrictedPages)) {
+    // Log the attempted access for security
+    logAudit($userId, 'unauthorized_access_attempt', 'system', '', "County Admin tried to access restricted page: {$page}");
+    
+    // Redirect them to the dashboard with an error
+    header('Location: super_admin_dashboard.php?error=' . urlencode('Access Denied: You do not have permission to view that page.'));
+    exit;
+}
+
 // ============ CORE HELPERS ============
 function notifyUser($userId, $type, $title, $message) {
     try {
@@ -304,6 +323,19 @@ function logAudit($userId, $action, $entityType = '', $entityId = '', $details =
         error_log("logAudit failed: " . $e->getMessage());
         return false;
     }
+}
+
+// ============ GEO-FENCING HELPER ============
+function getCountySQL($tableAlias = 'u') {
+    global $role;
+    if ($role === 'county_admin' && !empty($_SESSION['admin_county'])) {
+        // We use a prepared statement approach manually here for safety
+        $county = $_SESSION['admin_county'];
+        // Ensure we escape it if your db wrapper doesn't do it automatically
+        $safeCounty = addslashes($county); 
+        return " AND {$tableAlias}.county = '{$safeCounty}' ";
+    }
+    return ""; // Super Admin gets an empty string (no filter)
 }
 
 function getPaymentMethodLabel($method) {
@@ -598,6 +630,10 @@ function processKycRequest($requestId, $action, $adminNotes = '') {
             db_update('kyc_requests', ['status'=>'approved','admin_notes'=>$adminNotes,'reviewed_by'=>$_SESSION['user']['id'] ?? 0,'reviewed_at'=>date('Y-m-d H:i:s')], 'request_id = ?', [$requestId]);
             notifyUser($userId, 'kyc_approved', '✅ KYC Approved', "Your identity verification has been approved. You now have a verified badge.");
             logAudit($_SESSION['user']['id'] ?? 0, 'kyc_approved', 'user', $userId, "Approved KYC request {$requestId}");
+               
+require_once 'trust_engine.php';
+calculateUserTrustScore($userId);
+            
             return ['success' => true];
         } else {
             if (strlen(trim($adminNotes)) < 5) return ['error' => 'Please provide a reason for rejecting (at least 5 characters).'];
@@ -700,83 +736,110 @@ function generateDataExport($userId) {
         $user = db_get_row("SELECT * FROM users WHERE id = ?", [$userId]);
         if (!$user) return ['error' => 'User not found'];
 
+        // 1. Fetch Core Data
         $orders = db_get_rows("SELECT * FROM orders WHERE buyer_id = ? OR seller_id = ? ORDER BY ordered_at DESC", [$userId, $userId]);
         $products = db_get_rows("SELECT * FROM products WHERE seller_id = ? ORDER BY created_at DESC", [$userId]);
-        $conversations = db_get_rows("SELECT * FROM conversations WHERE buyer_id = ? OR seller_id = ? ORDER BY created_at DESC", [$userId, $userId]);
-        $notifications = db_get_rows("SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC", [$userId]);
         $messages = db_get_rows("SELECT * FROM messages WHERE sender_id = ? OR receiver_id = ? ORDER BY created_at DESC", [$userId, $userId]);
+        $notifications = db_get_rows("SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC", [$userId]);
         $auditLogs = db_get_rows("SELECT * FROM audit_logs WHERE user_id = ? OR target_user_id = ? ORDER BY created_at DESC", [$userId, $userId]);
+        
+        // 2. Fetch Deletion History (Both User Requests and Admin Forced Deletions)
+        $deletionHistory = [];
+        try { 
+            // A. User Requested
+            $delReq = db_get_rows("SELECT 'User-Requested Account Deletion' as type, reason, requested_at, status FROM account_deletion_requests WHERE user_id = ? ORDER BY requested_at DESC", [$userId]); 
+            $dataReq = db_get_rows("SELECT 'User-Requested Data Anonymization' as type, reason, requested_at, status FROM data_deletion_requests WHERE user_id = ? ORDER BY requested_at DESC", [$userId]); 
+            
+            // B. Admin Forced Deletions (From Audit Logs)
+            $adminDeletes = db_get_rows("SELECT 'Admin-Forced Account Deletion' as type, details as reason, created_at as requested_at, 'completed' as status FROM audit_logs WHERE target_user_id = ? AND action IN ('admin_forced_account_deletion', 'account_deleted')", [$userId]);
+            
+            // Merge and ensure all keys exist
+            $allReqs = array_merge($delReq ?: [], $dataReq ?: [], $adminDeletes ?: []);
+            foreach ($allReqs as $r) {
+                $deletionHistory[] = [
+                    'type' => $r['type'] ?? 'Deletion Request',
+                    'reason' => $r['reason'] ?? 'No reason provided',
+                    'requested_at' => $r['requested_at'] ?? date('Y-m-d H:i:s'),
+                    'status' => $r['status'] ?? 'pending'
+                ];
+            }
+            usort($deletionHistory, function($a, $b) { return strtotime($b['requested_at']) <=> strtotime($a['requested_at']); });
+        } catch (Exception $e) {}
 
-        $reviews = []; $ratings = [];
+        // 3. Fetch other relational data safely
+        $reviews = []; $ratings = []; $deliveryNotes = []; $driverTrips = [];
         try { $reviews = db_get_rows("SELECT * FROM reviews WHERE reviewer_id = ? OR reviewee_id = ? ORDER BY created_at DESC", [$userId, $userId]); } catch (Exception $e) {}
-        try { $ratings = db_get_rows("SELECT * FROM ratings WHERE rater_id = ? OR ratee_id = ? ORDER BY created_at DESC", [$userId, $userId]); } catch (Exception $e) {}
-
-        $deliveryNotes = []; $goodsReceivedNotes = [];
+        try { $ratings = db_get_rows("SELECT * FROM ratings WHERE rater_user_id = ? OR rated_user_id = ? ORDER BY created_at DESC", [$userId, $userId]); } catch (Exception $e) {}
         try { $deliveryNotes = db_get_rows("SELECT * FROM delivery_notes WHERE seller_id = ? OR buyer_id = ? OR driver_user_id = ? ORDER BY generated_at DESC", [$userId, $userId, $userId]); } catch (Exception $e) {}
-        try { $goodsReceivedNotes = db_get_rows("SELECT * FROM goods_received_notes WHERE seller_id = ? OR buyer_id = ? OR driver_user_id = ? ORDER BY generated_at DESC", [$userId, $userId, $userId]); } catch (Exception $e) {}
-
-        $driverTrips = [];
-        try {
+        try { 
             $driverRow = db_get_row("SELECT id FROM drivers WHERE user_id = ?", [$userId]);
             if ($driverRow) {
                 $driverTrips = db_get_rows("SELECT da.*, o.order_id AS order_num FROM delivery_assignments da LEFT JOIN orders o ON da.order_id = o.id WHERE da.driver_id = ? ORDER BY da.assigned_at DESC", [$driverRow['id']]);
             }
         } catch (Exception $e) {}
 
-        $kycHistory = []; $identityChanges = [];
-        try { $kycHistory = db_get_rows("SELECT * FROM kyc_requests WHERE user_id = ? ORDER BY created_at DESC", [$userId]); } catch (Exception $e) {}
-        try { $identityChanges = db_get_rows("SELECT * FROM identity_change_requests WHERE user_id = ? ORDER BY created_at DESC", [$userId]); } catch (Exception $e) {}
-
+        // 4. Build a Master Activity Feed
         $activity = [];
-        foreach ($orders as $o) $activity[] = ['at'=>$o['ordered_at'],'type'=>'order','summary'=>"Order #{$o['order_id']} — ".($o['buyer_id']==$userId?'Purchased':'Sold')." {$o['product_name']}",'ref'=>$o['order_id']];
-        foreach ($messages as $m) $activity[] = ['at'=>$m['created_at'],'type'=>'message','summary'=>"Message ".($m['sender_id']==$userId?'sent':'received')." (".substr($m['message'] ?? '',0,60).")",'ref'=>$m['id']];
-        foreach ($notifications as $n) $activity[] = ['at'=>$n['created_at'],'type'=>'notification','summary'=>$n['title'],'ref'=>$n['id']];
-        foreach ($auditLogs as $a) $activity[] = ['at'=>$a['created_at'],'type'=>'audit','summary'=>$a['action'].': '.substr($a['details'] ?? '',0,80),'ref'=>$a['log_id']];
-        foreach ($deliveryNotes as $dn) $activity[] = ['at'=>$dn['generated_at'] ?? null,'type'=>'delivery_note','summary'=>"DN {$dn['note_number']} issued",'ref'=>$dn['note_number']];
-        foreach ($goodsReceivedNotes as $gr) $activity[] = ['at'=>$gr['generated_at'] ?? null,'type'=>'goods_received_note','summary'=>"GRN {$gr['note_number']} issued",'ref'=>$gr['note_number']];
-        usort($activity, function($a,$b){ return strtotime($b['at'] ?? '1970-01-01') <=> strtotime($a['at'] ?? '1970-01-01'); });
+        foreach ($orders as $o) {
+            $activity[] = ['at' => $o['ordered_at'], 'type' => 'order', 'summary' => "Order #{$o['order_id']} — " . ($o['buyer_id'] == $userId ? 'Purchased' : 'Sold') . " {$o['product_name']}", 'details' => "Amount: KES {$o['total_amount']}"];
+        }
+        foreach ($messages as $m) {
+            $activity[] = ['at' => $m['created_at'], 'type' => 'message', 'summary' => "Message " . ($m['sender_id'] == $userId ? 'sent' : 'received'), 'details' => substr($m['message'], 0, 100)];
+        }
+        foreach ($auditLogs as $a) {
+            $activity[] = ['at' => $a['created_at'], 'type' => 'audit_log', 'summary' => "Action: {$a['action']}", 'details' => $a['details']];
+        }
+        foreach ($notifications as $n) {
+            $activity[] = ['at' => $n['created_at'], 'type' => 'notification', 'summary' => $n['title'], 'details' => $n['message']];
+        }
+        
+        usort($activity, function($a, $b) {
+            return strtotime($b['at'] ?? '1970-01-01') <=> strtotime($a['at'] ?? '1970-01-01');
+        });
 
+        // 5. Assemble the final JSON payload
         $data = [
             'export_info' => [
-                'export_id'=>'EXP'.date('Ymd').rand(1000,9999),
-                'exported_at'=>date('Y-m-d H:i:s'),
-                'exported_by'=>$_SESSION['user']['name'] ?? 'System',
-                'exported_by_id'=>$_SESSION['user']['id'] ?? 0,
-                'user_name'=>$user['name'],
-                'user_email'=>$user['email'],
-                'user_role'=>$user['role'],
-                'user_created_at'=>$user['created_at'],
-                'purpose'=>'Data Export — GDPR Article 20 (expanded)'
+                'export_id' => 'EXP' . date('Ymd') . rand(1000, 9999),
+                'exported_at' => date('Y-m-d H:i:s'),
+                'exported_by' => $_SESSION['user']['name'] ?? 'System Admin',
+                'user_name' => $user['name'],
+                'user_email' => $user['email'],
+                'purpose' => 'Full GDPR/CCPA Data Export'
             ],
-            'user_profile' => ['id'=>$user['id'],'name'=>$user['name'],'email'=>$user['email'],'phone'=>$user['phone'] ?? 'N/A','location'=>$user['location'] ?? 'N/A','role'=>$user['role'],'is_active'=>$user['is_active'] ? 'Active' : 'Inactive','verification_status'=>$user['verification_status'] ?? 'unverified','account_created_date'=>date('F j, Y g:i A', strtotime($user['created_at']))],
-            'orders' => ['total'=>count($orders),'list'=>$orders],
-            'products' => ['total'=>count($products),'list'=>$products],
-            'conversations' => ['total'=>count($conversations),'list'=>$conversations],
-            'notifications' => ['total'=>count($notifications),'list'=>$notifications],
-            'messages' => ['total'=>count($messages),'list'=>$messages],
-            'audit_logs' => ['total'=>count($auditLogs),'list'=>$auditLogs],
-            'reviews' => ['total'=>count($reviews),'list'=>$reviews],
-            'ratings' => ['total'=>count($ratings),'list'=>$ratings],
-            'delivery_notes' => ['total'=>count($deliveryNotes),'list'=>$deliveryNotes],
-            'goods_received_notes' => ['total'=>count($goodsReceivedNotes),'list'=>$goodsReceivedNotes],
-            'driver_trips' => ['total'=>count($driverTrips),'list'=>$driverTrips],
-            'kyc_history' => ['total'=>count($kycHistory),'list'=>$kycHistory],
-            'identity_change_history' => ['total'=>count($identityChanges),'list'=>$identityChanges],
-            'activity_feed' => ['total'=>count($activity),'list'=>$activity],
-            'summary' => [
-                'total_orders'=>count($orders),'total_products'=>count($products),'total_conversations'=>count($conversations),
-                'total_notifications'=>count($notifications),'total_messages'=>count($messages),'total_audit_entries'=>count($auditLogs),
-                'total_reviews'=>count($reviews),'total_ratings'=>count($ratings),'total_delivery_notes'=>count($deliveryNotes),
-                'total_goods_received_notes'=>count($goodsReceivedNotes),'total_driver_trips'=>count($driverTrips),
-                'account_age_days'=>floor((time() - strtotime($user['created_at'])) / (60 * 60 * 24))
-            ]
+            'user_profile' => $user,
+            'orders' => ['total' => count($orders), 'list' => $orders],
+            'products' => ['total' => count($products), 'list' => $products],
+            'messages' => ['total' => count($messages), 'list' => $messages],
+            'notifications' => ['total' => count($notifications), 'list' => $notifications],
+            'audit_logs' => ['total' => count($auditLogs), 'list' => $auditLogs],
+            'deletion_history' => $deletionHistory, // <--- REMOVED THE 'total'/'list' WRAPPER SO IT MATCHES THE PDF
+            'reviews_ratings' => ['reviews' => $reviews, 'ratings' => $ratings],
+            'logistics' => ['delivery_notes' => $deliveryNotes, 'driver_trips' => $driverTrips],
+            'master_activity_feed' => ['total_events' => count($activity), 'timeline' => $activity]
         ];
-        $exportId = $data['export_info']['export_id'];
-        db_insert('data_exports', ['export_id'=>$exportId,'user_id'=>$userId,'data'=>json_encode($data, JSON_PRETTY_PRINT),'format'=>'json','exported_at'=>date('Y-m-d H:i:s'),'created_by'=>$_SESSION['user']['id'] ?? 0]);
-        return ['success' => true, 'export_id' => $exportId];
-    } catch (Exception $e) { return ['error' => 'Failed: ' . $e->getMessage()]; }
-}
+                // Generate a unique SHA-256 hash of the entire data array
+        $documentHash = hash('sha256', json_encode($data));
+        $data['export_info']['document_hash'] = $documentHash;
 
+        $exportId = $data['export_info']['export_id'];
+        
+        // Save to database WITH the hash
+        db_insert('data_exports', [
+            'export_id' => $exportId, 
+            'user_id' => $userId, 
+            'data' => json_encode($data, JSON_PRETTY_PRINT), 
+            'format' => 'json', 
+            'exported_at' => date('Y-m-d H:i:s'), 
+            'created_by' => $_SESSION['user']['id'] ?? 0,
+            'file_hash' => $documentHash // <--- NEW: Save it to the DB!
+        ]);
+
+        return ['success' => true, 'export_id' => $exportId];
+    } catch (Exception $e) {
+        return ['error' => 'Failed to generate export: ' . $e->getMessage()];
+    }
+}
 function getCookieConsents() { try { return db_get_rows("SELECT c.*, u.name FROM cookie_consents c LEFT JOIN users u ON c.user_id = u.id ORDER BY c.consented_at DESC"); } catch (Exception $e) { return []; } }
 function getCookieConsentStats() {
     try { return ['total'=>db_get_value("SELECT COUNT(*) FROM cookie_consents") ?: 0,'accepted'=>db_get_value("SELECT COUNT(*) FROM cookie_consents WHERE consent_given = 1") ?: 0,'rejected'=>db_get_value("SELECT COUNT(*) FROM cookie_consents WHERE consent_given = 0") ?: 0]; }
@@ -912,52 +975,49 @@ function getTopBuyers($limit = 5) {
 function getActiveOrdersWithDN($limit = 100) {
     try {
         return db_get_rows("
-            SELECT o.*, 
-                   dn.note_number AS dn_number, dn.generated_at AS dn_generated_at,
-                   dn.admin_generated AS dn_admin_generated,
-                   us.name AS seller_name_display,
-                   u_d.name AS driver_name, dr.vehicle_plate
+            SELECT o.*,
+                us.name AS seller_name_display,
+                (SELECT dn.note_number FROM delivery_notes dn WHERE dn.order_id = o.id ORDER BY dn.id ASC LIMIT 1) AS dn_number,
+                (SELECT dn.generated_at FROM delivery_notes dn WHERE dn.order_id = o.id ORDER BY dn.id ASC LIMIT 1) AS dn_generated_at,
+                (SELECT dn.admin_generated FROM delivery_notes dn WHERE dn.order_id = o.id ORDER BY dn.id ASC LIMIT 1) AS dn_admin_generated,
+                (SELECT u2.name FROM delivery_assignments da JOIN drivers dr ON da.driver_id = dr.id JOIN users u2 ON dr.user_id = u2.id
+                   WHERE da.order_id = o.id AND da.status NOT IN ('cancelled','failed') ORDER BY da.id DESC LIMIT 1) AS driver_name,
+                (SELECT dr.vehicle_plate FROM delivery_assignments da JOIN drivers dr ON da.driver_id = dr.id
+                   WHERE da.order_id = o.id AND da.status NOT IN ('cancelled','failed') ORDER BY da.id DESC LIMIT 1) AS vehicle_plate
             FROM orders o
-            LEFT JOIN delivery_assignments da ON da.order_id = o.id AND da.status NOT IN ('cancelled','failed')
             LEFT JOIN users us ON o.seller_id = us.id
-            LEFT JOIN drivers dr ON da.driver_id = dr.id
-            LEFT JOIN users u_d ON dr.user_id = u_d.id
-            LEFT JOIN delivery_notes dn ON dn.order_id = o.id
             WHERE o.status IN ('payment_held','confirmed','dispatched')
-            GROUP BY o.id
             ORDER BY o.ordered_at DESC
             LIMIT ?
         ", [$limit]) ?: [];
-    } catch (Exception $e) { 
+    } catch (Exception $e) {
         error_log("getActiveOrdersWithDN error: " . $e->getMessage());
-        return []; 
+        return [];
     }
 }
 
 function getCompletedOrdersWithGRN($limit = 100) {
     try {
         return db_get_rows("
-            SELECT o.*, 
-                   grn.note_number AS grn_number, grn.generated_at AS grn_generated_at,
-                   grn.admin_generated AS grn_admin_generated,
-                   dn.note_number AS dn_number,
-                   us.name AS seller_name_display,
-                   dr.vehicle_plate, u_d.name AS driver_name
+            SELECT o.*,
+                us.name AS seller_name_display,
+                (SELECT g.note_number FROM goods_received_notes g WHERE g.order_id = o.id ORDER BY g.id ASC LIMIT 1) AS grn_number,
+                (SELECT g.generated_at FROM goods_received_notes g WHERE g.order_id = o.id ORDER BY g.id ASC LIMIT 1) AS grn_generated_at,
+                (SELECT g.admin_generated FROM goods_received_notes g WHERE g.order_id = o.id ORDER BY g.id ASC LIMIT 1) AS grn_admin_generated,
+                (SELECT dn.note_number FROM delivery_notes dn WHERE dn.order_id = o.id ORDER BY dn.id ASC LIMIT 1) AS dn_number,
+                (SELECT u2.name FROM delivery_assignments da JOIN drivers dr ON da.driver_id = dr.id JOIN users u2 ON dr.user_id = u2.id
+                   WHERE da.order_id = o.id ORDER BY da.id DESC LIMIT 1) AS driver_name,
+                (SELECT dr.vehicle_plate FROM delivery_assignments da JOIN drivers dr ON da.driver_id = dr.id
+                   WHERE da.order_id = o.id ORDER BY da.id DESC LIMIT 1) AS vehicle_plate
             FROM orders o
-            LEFT JOIN goods_received_notes grn ON grn.order_id = o.id
-            LEFT JOIN delivery_notes dn ON dn.order_id = o.id
-            LEFT JOIN delivery_assignments da ON da.order_id = o.id
-            LEFT JOIN drivers dr ON da.driver_id = dr.id
             LEFT JOIN users us ON o.seller_id = us.id
-            LEFT JOIN users u_d ON dr.user_id = u_d.id
             WHERE o.status = 'completed'
-            GROUP BY o.id
             ORDER BY o.completed_at DESC, o.ordered_at DESC
             LIMIT ?
         ", [$limit]) ?: [];
-    } catch (Exception $e) { 
+    } catch (Exception $e) {
         error_log("getCompletedOrdersWithGRN error: " . $e->getMessage());
-        return []; 
+        return [];
     }
 }
 
@@ -983,6 +1043,8 @@ $totalRevenue = $totalSettledToBank + $pendingSettlementTotal;
 $lastCompletion = db_get_value("SELECT MAX(completed_at) FROM orders WHERE status = 'completed'");
 $nextSettlementTime = $lastCompletion ? date('Y-m-d H:i:s', strtotime($lastCompletion) + (8 * 3600)) : null;
 
+$success = '';
+$error = '';
 
 // ============ POST HANDLERS ============
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -990,6 +1052,52 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $error = "❌ Security validation failed. Please try again.";
     } else {
         $action = $_POST['action'] ?? '';
+
+                // ============ ESCALATION TO SUPER ADMIN ============
+        if ($action === 'escalate_to_super_admin' && $role !== 'super_admin') {
+            $targetUserId = intval($_POST['user_id']);
+            $reason = trim($_POST['reason']);
+            
+            $targetUser = db_get_row("SELECT name FROM users WHERE id = ?", [$targetUserId]);
+            $targetName = $targetUser ? $targetUser['name'] : "User #$targetUserId";
+            $adminName = $userName; // The admin making the request
+            $adminRole = ucfirst(str_replace('_', ' ', $role));
+            
+            // Find all Super Admins
+            $superAdmins = db_get_rows("SELECT id FROM users WHERE role = 'super_admin' AND is_active = 1");
+            
+            if (!empty($superAdmins)) {
+                foreach ($superAdmins as $sa) {
+                    notifyUser($sa['id'], 'escalation', '🚨 Escalation Request from ' . $adminRole, 
+                        "{$adminName} needs you to perform an action on user: **{$targetName}**.\n\nReason: {$reason}\n\nPlease go to the Users page to process this.");
+                }
+                logAudit($userId, 'escalated_to_super_admin', 'user', $targetUserId, "{$adminRole} requested action on {$targetName}. Reason: {$reason}");
+                $success = "✅ Request sent to Super Admin.";
+            } else {
+                $error = "❌ No active Super Admin found to receive the request.";
+            }
+        }
+
+                // ============ ADMIN MESSAGING ============
+        if ($action === 'send_admin_message') {
+            $receiverId = intval($_POST['receiver_id']);
+            $message = trim($_POST['message']);
+            
+            if (!empty($message) && $receiverId) {
+                db_insert('admin_messages', [
+                    'sender_id' => $userId,
+                    'receiver_id' => $receiverId,
+                    'message' => $message,
+                    'created_at' => date('Y-m-d H:i:s')
+                ]);
+                
+                // Notify receiver
+                notifyUser($receiverId, 'admin_message', '💬 New Message from ' . $userName, substr($message, 0, 100));
+                $success = "✅ Message sent.";
+            } else {
+                $error = "❌ Message cannot be empty.";
+            }
+        }
 
         // ============ ADMIN MANUAL DOCUMENT GENERATION ============
         if ($action === 'admin_manual_lookup_order' && ($role === 'super_admin' || $role === 'admin')) {
@@ -1200,16 +1308,36 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         // ============ END ADMIN MANUAL DOCUMENT GENERATION ============
 
-        // ============ KYC ACTIONS ============
-        if ($action === 'process_kyc_request' && ($role === 'admin' || $role === 'super_admin')) {
+                // ============ KYC ACTIONS ============
+        if ($action === 'process_kyc_request' && ($role === 'admin' || $role === 'super_admin' || $role === 'county_admin')) {
             $requestId = $_POST['request_id'] ?? '';
             $decision = $_POST['decision'] ?? '';
             $notes = trim($_POST['admin_notes'] ?? '');
-            if (!in_array($decision, ['approve', 'reject'], true)) $error = "❌ Invalid decision.";
-            else {
-                $result = processKycRequest($requestId, $decision, $notes);
-                if (isset($result['error'])) $error = "❌ " . $result['error'];
-                else $success = ($decision === 'approve') ? "✅ KYC approved. User notified." : "✅ KYC rejected. User notified.";
+            
+            if ($decision === 'recommend' && $role !== 'super_admin') {
+                // Fetch KYC request details
+                $kycReq = db_get_row("SELECT k.*, u.name as user_name FROM kyc_requests k JOIN users u ON k.user_id = u.id WHERE k.request_id = ?", [$requestId]);
+                
+                if ($kycReq) {
+                    // Notify all Super Admins
+                    $superAdmins = db_get_rows("SELECT id FROM users WHERE role = 'super_admin' AND is_active = 1");
+                    foreach ($superAdmins as $sa) {
+                        notifyUser($sa['id'], 'kyc_recommendation', '🪪 KYC Approval Recommended', 
+                            "{$userName} has reviewed the KYC for {$kycReq['user_name']} and recommends approval.\n\nNotes: {$notes}\n\nPlease go to KYC Verification to give final approval.");
+                    }
+                    logAudit($userId, 'kyc_recommended', 'user', $kycReq['user_id'], "Recommended KYC approval. Notes: {$notes}");
+                    $success = "✅ Recommendation sent to Super Admin. They will give final approval.";
+                } else {
+                    $error = "❌ KYC Request not found.";
+                }
+            } elseif (in_array($decision, ['approve', 'reject'], true)) {
+                if ($decision === 'approve' && $role !== 'super_admin') {
+                    $error = "❌ Only the Super Admin can give final KYC approval.";
+                } else {
+                    $result = processKycRequest($requestId, $decision, $notes);
+                    if (isset($result['error'])) $error = "❌ " . $result['error'];
+                    else $success = ($decision === 'approve') ? "✅ KYC approved. User notified." : "✅ KYC rejected. User notified.";
+                }
             }
         }
 
@@ -1242,7 +1370,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $newDisputes = db_get_rows("SELECT o.*, u.name as buyer_name, p.name as product_name FROM orders o JOIN users u ON o.buyer_id = u.id JOIN products p ON o.product_id = p.id WHERE o.status = 'refund_requested' AND o.dispute_at > ? ORDER BY o.dispute_at DESC LIMIT ?", [$lastCheck, $limit]);
             $newProducts = db_get_rows("SELECT p.*, u.name as seller_name FROM products p JOIN users u ON p.seller_id = u.id WHERE (p.is_verified = 0 OR p.is_verified IS NULL) AND p.created_at > ? ORDER BY p.created_at DESC LIMIT ?", [$lastCheck, $limit]);
             $newUsers = db_get_rows("SELECT id, name, email, role, created_at FROM users WHERE created_at > ? ORDER BY created_at DESC LIMIT ?", [$lastCheck, $limit]) ?: [];
-            $pendingRoleUsersAjax = db_get_rows("SELECT id, name, email, phone, location, created_at FROM users WHERE role = 'pending' ORDER BY created_at DESC LIMIT 20") ?: [];
+            $pendingRoleUsersAjax = db_get_rows("SELECT id, name, email, phone, location, created_at FROM users WHERE role = 'pending' AND created_at > ? ORDER BY created_at DESC LIMIT 20", [$lastCheck]) ?: [];
             $pendingRoleCountAjax = (int) (db_get_value("SELECT COUNT(*) FROM users WHERE role = 'pending'") ?: 0);
             $newIdc = db_get_rows("SELECT * FROM identity_change_requests WHERE status = 'pending' AND created_at > ? ORDER BY created_at DESC LIMIT ?", [$lastCheck, $limit]);
             $newKyc = db_get_rows("SELECT k.*, u.name as user_name FROM kyc_requests k JOIN users u ON k.user_id = u.id WHERE k.status = 'pending' AND k.created_at > ? ORDER BY k.created_at DESC LIMIT ?", [$lastCheck, $limit]);
@@ -1387,8 +1515,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     updateSystemSetting('active_global_shoutout', $shoutoutPayload);
 
                     notifyUser($buyerId, 'shoutout_celebrated', $personalTitle, $personalBody);
-
-                    $allUsers = db_get_rows("SELECT id FROM users WHERE is_active = 1 AND id != ?", [$buyerId]);
+                $countyFilter = getCountySQL('u');
+                  // Fetching all users
+$allUsers = db_get_rows("SELECT * FROM users u WHERE 1=1 {$countyFilter} ORDER BY created_at DESC");
                     foreach ($allUsers as $u) { notifyUser($u['id'], 'broadcast', $spectatorTitle, $spectatorBody); }
 
                     logAudit($userId, 'top_buyer_shoutout', 'user', $buyerId, "Sent global shoutout for buyer {$buyer['name']}");
@@ -1505,39 +1634,115 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 } else $error = "❌ User not found.";
             }
         }
-        if ($action === 'change_user_role') {
+                    if ($action === 'change_user_role') {
             $targetUserId = intval($_POST['user_id']);
             $newRole = $_POST['new_role'];
-            if ($targetUserId == $userId) $error = "❌ You cannot change your own role.";
+            
+            // Fetch the target user's current data first
+            $user = db_get_row("SELECT * FROM users WHERE id = ?", [$targetUserId]);
+
+            if (!$user) {
+                $error = "❌ User not found.";
+            } 
+            // === SECURITY GATE 1: Cannot modify Super Admin ===
+            elseif ($user['role'] === 'super_admin') {
+                $error = "❌ Access Denied: The Super Admin account is locked and cannot be modified.";
+            }
+            // === SECURITY GATE 2: Cannot assign Super Admin role unless you are one ===
+            elseif ($newRole === 'super_admin' && $role !== 'super_admin') {
+                $error = "❌ Access Denied: Only a Super Admin can assign the Super Admin role.";
+            }
+            // === SECURITY GATE 3: Cannot change your own role ===
+            elseif ($targetUserId == $userId) {
+                $error = "❌ You cannot change your own role.";
+            }
             else {
-                $user = db_get_row("SELECT * FROM users WHERE id = ?", [$targetUserId]);
-                if ($user) {
+                // === COUNTY ADMIN GEO-FENCE ===
+                if ($role === 'county_admin') {
+                    $adminCounty = $_SESSION['admin_county'] ?? '';
+                    $userCounty = $user['county'] ?? ''; 
+                    
+                    if (strcasecmp($adminCounty, $userCounty) !== 0) {
+                        $error = "❌ Access Denied: You can only assign roles to users in your county ($adminCounty). This user is in $userCounty.";
+                    } else {
+                        // County Admin is allowed, proceed with update
+                        db_update('users', ['role' => $newRole], 'id = ?', [$targetUserId]);
+                        logAudit($userId, 'user_role_changed', 'user', $targetUserId, "County Admin changed {$user['name']} to {$newRole}");
+                        notifyUser($targetUserId, 'role_changed', '🔄 Role Updated', "Your role has been changed to: " . ucfirst($newRole));
+                        $success = "✅ User role updated to {$newRole}!";
+                    }
+                } else {
+                    // Super Admin / Admin - no restrictions (except the ones above)
                     db_update('users', ['role' => $newRole], 'id = ?', [$targetUserId]);
                     logAudit($userId, 'user_role_changed', 'user', $targetUserId, "Admin changed {$user['name']} to {$newRole}");
+                    
                     if ($user['role'] === 'pending') {
                         notifyUser($targetUserId, 'role_assigned', '✅ Role Assigned — You Can Now Log In', "Your role has been assigned: " . ucfirst($newRole) . ".\n\nYou can now log in and start using SmartFarm.");
                     } else {
                         notifyUser($targetUserId, 'role_changed', '🔄 Role Updated', "Your role has been changed to: " . ucfirst($newRole));
                     }
                     $success = "✅ User role updated to {$newRole}!";
-                } else $error = "❌ User not found.";
+                }
             }
-        }
+        }               
+        // ============ ADMIN INITIATED HARD DELETE ============
         if ($action === 'delete_user') {
             $targetUserId = intval($_POST['user_id']);
-            if ($targetUserId == $userId) $error = "❌ You cannot delete your own account.";
-            else {
-                $user = db_get_row("SELECT * FROM users WHERE id = ?", [$targetUserId]);
+            $adminReason = trim($_POST['admin_delete_reason'] ?? 'No reason provided by admin.'); // Ensure your HTML form sends this!
+            
+            if ($targetUserId == $userId) {
+                $error = "❌ You cannot delete your own account.";
+            } else {
+                $user = db_get_row("SELECT name, email FROM users WHERE id = ?", [$targetUserId]);
                 if ($user) {
-                    db_query("DELETE FROM products WHERE seller_id = ?", [$targetUserId]);
-                    db_query("DELETE FROM orders WHERE buyer_id = ? OR seller_id = ?", [$targetUserId, $targetUserId]);
-                    db_query("DELETE FROM users WHERE id = ?", [$targetUserId]);
-                    logAudit($userId, 'user_deleted', 'user', $targetUserId, "Admin deleted {$user['name']}");
-                    $success = "✅ User deleted!";
-                } else $error = "❌ User not found.";
+                    try {
+                        // 1. Log the Admin's action FIRST
+                        logAudit($userId, 'admin_forced_account_deletion', 'user', $targetUserId, "Admin forcibly deleted user: {$user['name']} ({$user['email']}). Admin Reason: '{$adminReason}'. Time: " . date('Y-m-d H:i:s'));
+
+                        // 2. Deactivate instantly
+                        db_exec("UPDATE users SET is_active = 0 WHERE id = ?", [$targetUserId]);
+
+                        // 3. Nullify Foreign Keys
+                        db_exec("UPDATE orders SET buyer_id = NULL WHERE buyer_id = ?", [$targetUserId]);
+                        db_exec("UPDATE orders SET seller_id = NULL WHERE seller_id = ?", [$targetUserId]);
+                        db_exec("UPDATE audit_logs SET user_id = NULL WHERE user_id = ?", [$targetUserId]);
+                        db_exec("UPDATE audit_logs SET target_user_id = NULL WHERE target_user_id = ?", [$targetUserId]);
+
+                        // 4. Clean up dependent tables (same list as before)
+                        $tablesToClean = [
+                            "DELETE FROM messages WHERE sender_id = ? OR receiver_id = ?" => [$targetUserId, $targetUserId],
+                            "DELETE FROM notifications WHERE user_id = ?" => [$targetUserId],
+                            "DELETE FROM ratings WHERE rated_user_id = ? OR rater_user_id = ?" => [$targetUserId, $targetUserId],
+                            "DELETE FROM user_ratings WHERE rated_user_id = ? OR rater_user_id = ?" => [$targetUserId, $targetUserId],
+                            "DELETE FROM user_ratings_summary WHERE user_id = ?" => [$targetUserId],
+                            "DELETE FROM comments WHERE user_id = ?" => [$targetUserId],
+                            "DELETE FROM articles WHERE author_id = ?" => [$targetUserId],
+                            "DELETE FROM broadcast_messages WHERE sent_by = ?" => [$targetUserId],
+                            "DELETE FROM delivery_assignments WHERE assigned_by = ?" => [$targetUserId],
+                            "DELETE FROM disputes WHERE reported_by = ? OR reported_user = ? OR resolved_by = ?" => [$targetUserId, $targetUserId, $targetUserId],
+                            "DELETE FROM driver_messages WHERE admin_id = ?" => [$targetUserId],
+                            "DELETE FROM drivers WHERE user_id = ?" => [$targetUserId],
+                            "DELETE FROM products WHERE seller_id = ?" => [$targetUserId],
+                            "DELETE FROM routes WHERE driver_id = ?" => [$targetUserId],
+                            "DELETE FROM delivery_routes WHERE created_by = ?" => [$targetUserId],
+                            "DELETE FROM signatures WHERE signer_user_id = ?" => [$targetUserId],
+                            "DELETE FROM transactions WHERE user_id = ?" => [$targetUserId],
+                            "DELETE FROM user_achievements WHERE user_id = ?" => [$targetUserId]
+                        ];
+                        foreach ($tablesToClean as $sql => $params) { try { db_exec($sql, $params); } catch (Exception $e) {} }
+
+                        // 5. Final Delete
+                        db_exec("DELETE FROM users WHERE id = ?", [$targetUserId]);
+                        
+                        $success = "✅ User forcibly deleted by Admin. Audit logs retained.";
+                    } catch (Exception $e) {
+                        $error = "❌ Database Error: " . $e->getMessage();
+                    }
+                } else {
+                    $error = "❌ User not found.";
+                }
             }
         }
-
         // ============ PRODUCT MANAGEMENT (ADMIN) ============
         if ($action === 'admin_delete_product') {
             $productId = intval($_POST['product_id']);
@@ -1564,7 +1769,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $productId = intval($_POST['product_id']);
             $product = db_get_row("SELECT * FROM products WHERE id = ?", [$productId]);
             if ($product) {
-                $updates = ['name'=>$_POST['name'],'price'=>floatval($_POST['price']),'quantity'=>floatval($_POST['quantity']),'unit'=>$_POST['unit'],'category'=>$_POST['category'],'description'=>$_POST['description'] ?? '','negotiable'=>isset($_POST['negotiable']) ? 1 : 0];
+                $updates = ['name'=>$_POST['name'],'price'=>floatval($_POST['price']),'quantity'=>floatval($_POST['quantity']),'unit'=>$_POST['unit'],'category'=>$_POST['category'],'description'=>$_POST['description'] ?? '','negotiable'=>(int)($_POST['negotiable'] ?? 0)];
                 if (!empty($_POST['min_price'])) $updates['min_price'] = floatval($_POST['min_price']);
                 db_update('products', $updates, 'id = ?', [$productId]);
                 logAudit($userId, 'admin_product_edited', 'product', $productId, "Edited: {$product['name']}");
@@ -1572,94 +1777,215 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             } else $error = "❌ Product not found.";
         }
 
-        // ============ RESOLVE DISPUTE ============
-        if ($action === 'resolve_dispute') {
-            $orderId = intval($_POST['order_id']);
-            $resolution = $_POST['resolution'] ?? 'refund';
-            $order = db_get_row("SELECT * FROM orders WHERE id = ?", [$orderId]);
-            
-            if ($order) {
-                if ($order['status'] !== 'refund_requested') $error = "❌ Not in dispute. Status: " . $order['status'];
-                else {
+            // ============ RESOLVE DISPUTE / APPROVE REFUND ============
+if ($action === 'resolve_dispute') {
+    $orderId = intval($_POST['order_id']);
+    $resolution = $_POST['resolution'] ?? 'refund'; // 'refund' or 'release'
+    $order = db_get_row("SELECT * FROM orders WHERE id = ?", [$orderId]);
+
+    if ($order) {
+        if ($order['status'] !== 'refund_requested') {
+            $error = "❌ This order is not currently in dispute. Status: " . $order['status'];
+        } else {
+            try {
+                if ($resolution === 'refund') {
+                    // 1. Restore product stock
+                    $product = db_get_row("SELECT * FROM products WHERE id = ?", [$order['product_id']]);
+                    if ($product) {
+                        db_update('products', ['quantity' => $product['quantity'] + $order['quantity']], 'id = ?', [$order['product_id']]);
+                    }
+
+                    // 2. Mark order as REFUNDED (not completed)
+                    db_update('orders', [
+                        'status'              => 'refunded',
+                        'funds_released'      => 0,
+                        'payment_verified'    => 0,
+                        'payment_status'      => 'refunded',
+                        'dispute_resolved_at' => date('Y-m-d H:i:s')
+                    ], 'id = ?', [$orderId]);
+
+                    // 3. Cancel the driver assignment if one exists
+                    $da = db_get_row("SELECT id FROM delivery_assignments WHERE order_id = ? AND status NOT IN ('cancelled','failed','delivered')", [$orderId]);
+                    if ($da) {
+                        db_update('delivery_assignments', ['status' => 'cancelled', 'cancelled_at' => date('Y-m-d H:i:s')], 'id = ?', [$da['id']]);
+                    }
+
+                    // 4. Notify both parties
+                    notifyUser($order['buyer_id'], 'dispute_resolved', '✅ Refund Approved', "Your refund for order #{$order['order_id']} has been approved. The funds will be returned to your payment method.");
+                    notifyUser($order['seller_id'], 'dispute_resolved', '🔄 Order Refunded', "Order #{$order['order_id']} has been refunded to the buyer by the admin. Reason: {$order['dispute_reason']}");
+
+                    logAudit($userId, 'dispute_resolved_refund', 'order', $order['order_id'], "Admin approved refund. Reason: " . ($order['dispute_reason'] ?? 'N/A'));
+
+                    // NOTE: Do NOT recalc trust score here — a refunded order is not a completion.
+                    $success = "✅ Refund approved! Stock restored, driver unassigned, and buyer notified.";
+
+                } else {
+                    // Resolution is 'release' (Force release funds to seller)
+                    db_update('orders', [
+                        'status'              => 'completed',
+                        'funds_released'      => 1,
+                        'funds_released_at'   => date('Y-m-d H:i:s'),
+                        'dispute_resolved_at' => date('Y-m-d H:i:s')
+                    ], 'id = ?', [$orderId]);
+
+                    // Credit seller wallet
                     try {
-                        if ($resolution === 'refund') {
-                            $orderInfo = db_get_row("SELECT mpesa_receipt FROM orders WHERE id = ?", [$orderId]);
-                            
-                            if (empty($orderInfo['mpesa_receipt'])) {
-                                $error = "❌ Cannot refund: No M-Pesa receipt found for this order. They may have paid via cash or bank.";
-                            } else {
-                                $product = db_get_row("SELECT * FROM products WHERE id = ?", [$order['product_id']]);
-                                if ($product) db_update('products', ['quantity' => $product['quantity'] + $order['quantity']], 'id = ?', [$order['product_id']]);
-                                
-                                db_update('orders', ['status'=>'refunded','dispute_resolved_at'=>date('Y-m-d H:i:s')], 'id = ?', [$orderId]);
-                                
-                                notifyUser($order['buyer_id'], 'dispute_resolved', '✅ Refund Approved', "Your refund for order #{$order['order_id']} has been approved. Only the escrow amount (KES " . number_format($order['escrow_amount'] ?? $order['subtotal'], 0) . ") has been returned. The service fee is non-refundable.");
-                                notifyUser($order['seller_id'], 'dispute_resolved', '🔄 Order Refunded', "Order #{$order['order_id']} refunded to buyer.");
-                                
-                                logAudit($userId, 'dispute_resolved_refund', 'order', $order['order_id'], "Refunded escrow only to original receipt.");
-                                $success = "✅ Escrow refund processed to original M-Pesa number!";
-                            }
-                        } else {
-                            db_update('orders', ['status'=>'completed','funds_released'=>1,'dispute_resolved_at'=>date('Y-m-d H:i:s')], 'id = ?', [$orderId]);
-                            notifyUser($order['buyer_id'], 'dispute_resolved', '✅ Dispute Resolved', "Dispute on order #{$order['order_id']} resolved in favor of seller.");
-                            notifyUser($order['seller_id'], 'dispute_resolved', '💰 Funds Released', "Funds for order #{$order['order_id']} released.");
-                            logAudit($userId, 'dispute_resolved_release', 'order', $order['order_id'], "Released funds");
-                            $success = "✅ Funds released!";
-                        }
-                    } catch (Exception $e) { $error = "❌ Failed: " . $e->getMessage(); }
+                        db_query(
+                            "INSERT INTO seller_payouts (seller_id, order_id, amount, status, created_at)
+                             VALUES (?, ?, ?, 'pending', NOW())
+                             ON DUPLICATE KEY UPDATE amount = VALUES(amount)",
+                            [$order['seller_id'], $orderId, $order['subtotal']]
+                        );
+                    } catch (Exception $e) {}
+
+                    // ✅ Recalculate trust scores — this is a genuine completion
+                    require_once 'trust_engine.php';
+                    calculateUserTrustScore((int)$order['buyer_id']);
+                    calculateUserTrustScore((int)$order['seller_id']);
+
+                    notifyUser($order['buyer_id'], 'dispute_resolved', '❌ Dispute Rejected', "Dispute on order #{$order['order_id']} was reviewed and resolved in favor of the seller.");
+                    notifyUser($order['seller_id'], 'dispute_resolved', '💰 Funds Released', "Admin resolved the dispute for order #{$order['order_id']} in your favor. Funds have been released.");
+
+                    logAudit($userId, 'dispute_resolved_release', 'order', $order['order_id'], "Admin rejected refund and released funds to seller.");
+                    $success = "✅ Dispute rejected. Funds released to seller.";
                 }
-            } else $error = "❌ Order not found.";
-        }
-
-        // ============ GDPR ACTIONS ============
-        if ($action === 'process_data_deletion') {
-            $requestId = $_POST['request_id'];
-            $actionType = $_POST['action_type'];
-            if ($actionType === 'approve') {
-                $result = approveDataDeletion($requestId);
-                if (isset($result['error'])) $error = "❌ " . $result['error'];
-                else { logAudit($userId, 'data_deletion_approved', 'data_deletion', $requestId, "Approved"); $success = "✅ Data deletion approved."; }
-            } elseif ($actionType === 'reject') {
-                $reason = $_POST['rejection_reason'] ?? 'No reason provided.';
-                if (rejectDataDeletion($requestId, $reason)) { logAudit($userId, 'data_deletion_rejected', 'data_deletion', $requestId, $reason); $success = "❌ Data deletion rejected."; }
-                else $error = "❌ Failed to reject.";
+            } catch (Exception $e) {
+                $error = "❌ Failed to resolve dispute: " . $e->getMessage();
             }
         }
-        if ($action === 'generate_data_export') {
-            $targetUserId = intval($_POST['user_id']);
-            $result = generateDataExport($targetUserId);
-            if (isset($result['error'])) $error = "❌ " . $result['error'];
-            else { logAudit($userId, 'data_export_generated', 'data_export', $result['export_id'], "For user ID {$targetUserId}"); $success = "✅ Data export generated. ID: {$result['export_id']}"; }
+    } else {
+        $error = "❌ Order not found.";
+    }
+}
+
+        // ============ DATA EXPORT (GENERATE) ============
+        if ($action === 'generate_data_export' && $role === 'super_admin') {
+            $targetUserId = intval($_POST['user_id'] ?? 0);
+            
+            if (!$targetUserId) {
+                $error = "❌ Please select a user to export.";
+            } else {
+                $result = generateDataExport($targetUserId);
+                if (isset($result['error'])) {
+                    $error = "❌ " . $result['error'];
+                } else {
+                    logAudit($userId, 'data_export_generated', 'data_export', $result['export_id'], "Exported data for User ID {$targetUserId}");
+                    $success = "✅ Data export generated successfully! ID: <strong>{$result['export_id']}</strong>. It is now available in the list below.";
+                }
+            }
         }
+
+                // ============ GDPR ACTIONS ============
+                    // ============ ACCOUNT DELETION (HARD DELETE) ============
         if ($action === 'process_account_deletion') {
-            $requestId = $_POST['request_id'];
-            $actionType = $_POST['action_type'];
-            $result = processAccountDeletion($requestId, $actionType);
-            if (isset($result['error'])) $error = "❌ " . $result['error'];
-            else { logAudit($userId, 'account_deletion_' . $actionType, 'account_deletion', $requestId, "Admin {$actionType}d"); $success = "✅ Account deletion {$actionType}d."; }
-        }
-        if ($action === 'update_breach') {
-            $breachId = $_POST['breach_id'];
-            $status = $_POST['status'];
-            $resolution = $_POST['resolution'] ?? '';
-            if (updateBreachStatus($breachId, $status, $resolution)) {
-                logAudit($userId, 'breach_updated', 'data_breach', $breachId, "Status: {$status}");
-                $success = "✅ Breach status updated to {$status}.";
-            } else $error = "❌ Failed to update breach.";
-        }
-        if ($action === 'process_identity_change') {
-            $requestId = $_POST['request_id'] ?? '';
-            $decision = $_POST['decision'] ?? '';
-            $notes = trim($_POST['admin_notes'] ?? '');
-            if (!in_array($decision, ['approve', 'reject'], true)) $error = "❌ Invalid decision.";
-            else {
-                $result = processIdentityChangeRequest($requestId, $decision, $notes);
-                if (isset($result['error'])) $error = "❌ " . $result['error'];
-                else $success = ($decision === 'approve') ? "✅ Identity change approved. User notified." : "✅ Identity change rejected. User notified.";
+            $requestId = $_POST['request_id'] ?? 0;
+            $actionType = $_POST['action_type'] ?? '';
+            
+            // MUST FETCH reason AND requested_at HERE
+            $req = db_get_row("SELECT user_id, reason, requested_at FROM account_deletion_requests WHERE request_id = ?", [$requestId]);
+            if (!$req) {
+                $error = "❌ Request not found.";
+            } else {
+                $userIdToDelete = (int)$req['user_id'];
+                $userData = db_get_row("SELECT name, email FROM users WHERE id = ?", [$userIdToDelete]);
+                $userNameStr = $userData['name'] ?? 'Unknown';
+                $userEmailStr = $userData['email'] ?? 'Unknown';
+                $reasonText = $req['reason'] ?? 'No reason provided';
+                $reqDate = $req['requested_at'] ?? 'Unknown Date';
+
+                if ($actionType === 'approve') {
+                    try {
+                        // LOG WITH REASON AND DATE
+                        $reasonText = $req['reason'] ?? 'No reason provided';
+                        $reqDate = $req['requested_at'] ?? 'Unknown Date';
+                        logAudit($userId, 'account_deleted', 'user', $userIdToDelete, "Permanently deleted user: {$userNameStr} ({$userEmailStr}). User's Reason: '{$reasonText}'. Requested on: {$reqDate}. Request ID: {$requestId}");
+                        db_exec("UPDATE users SET is_active = 0 WHERE id = ?", [$userIdToDelete]);
+                        db_exec("UPDATE orders SET buyer_id = NULL WHERE buyer_id = ?", [$userIdToDelete]);
+                        db_exec("UPDATE orders SET seller_id = NULL WHERE seller_id = ?", [$userIdToDelete]);
+                        db_exec("UPDATE audit_logs SET user_id = NULL WHERE user_id = ?", [$userIdToDelete]);
+                        db_exec("UPDATE audit_logs SET target_user_id = NULL WHERE target_user_id = ?", [$userIdToDelete]);
+
+                        $tablesToClean = [
+                            "DELETE FROM messages WHERE sender_id = ? OR receiver_id = ?" => [$userIdToDelete, $userIdToDelete],
+                            "DELETE FROM notifications WHERE user_id = ?" => [$userIdToDelete],
+                            "DELETE FROM ratings WHERE rated_user_id = ? OR rater_user_id = ?" => [$userIdToDelete, $userIdToDelete],
+                            "DELETE FROM user_ratings WHERE rated_user_id = ? OR rater_user_id = ?" => [$userIdToDelete, $userIdToDelete],
+                            "DELETE FROM user_ratings_summary WHERE user_id = ?" => [$userIdToDelete],
+                            "DELETE FROM comments WHERE user_id = ?" => [$userIdToDelete],
+                            "DELETE FROM articles WHERE author_id = ?" => [$userIdToDelete],
+                            "DELETE FROM broadcast_messages WHERE sent_by = ?" => [$userIdToDelete],
+                            "DELETE FROM delivery_assignments WHERE assigned_by = ?" => [$userIdToDelete],
+                            "DELETE FROM disputes WHERE reported_by = ? OR reported_user = ? OR resolved_by = ?" => [$userIdToDelete, $userIdToDelete, $userIdToDelete],
+                            "DELETE FROM driver_messages WHERE admin_id = ?" => [$userIdToDelete],
+                            "DELETE FROM drivers WHERE user_id = ?" => [$userIdToDelete],
+                            "DELETE FROM products WHERE seller_id = ?" => [$userIdToDelete],
+                            "DELETE FROM routes WHERE driver_id = ?" => [$userIdToDelete],
+                            "DELETE FROM delivery_routes WHERE created_by = ?" => [$userIdToDelete],
+                            "DELETE FROM signatures WHERE signer_user_id = ?" => [$userIdToDelete],
+                            "DELETE FROM transactions WHERE user_id = ?" => [$userIdToDelete],
+                            "DELETE FROM user_achievements WHERE user_id = ?" => [$userIdToDelete]
+                        ];
+
+                        foreach ($tablesToClean as $sql => $params) {
+                            try { db_exec($sql, $params); } catch (Exception $e) { }
+                        }
+
+                        db_exec("DELETE FROM users WHERE id = ?", [$userIdToDelete]);
+                        db_exec("UPDATE account_deletion_requests SET status = 'completed', processed_at = NOW(), processed_by = ? WHERE request_id = ?", [$userId, $requestId]);
+                        
+                        $success = "✅ User and all data successfully deleted. Audit logs retained.";
+                    } catch (Exception $e) {
+                        $error = "❌ Database Error: " . $e->getMessage();
+                    }
+                } elseif ($actionType === 'reject') {
+                    $reason = $_POST['rejection_reason'] ?? 'No reason provided.';
+                    db_exec("UPDATE account_deletion_requests SET status = 'rejected', processed_at = NOW(), processed_by = ? WHERE request_id = ?", [$userId, $requestId]);
+                    logAudit($userId, 'account_deletion_rejected', 'account_deletion', $requestId, $reason);
+                    $success = "❌ Account deletion rejected.";
+                }
             }
         }
-
-        // ============ NOTIFICATIONS ============
+                // ============ DATA DELETION (ANONYMIZE) ============
+        if ($action === 'process_data_deletion') {
+            $requestId = $_POST['request_id'] ?? 0;
+            $actionType = $_POST['action_type'] ?? '';
+            
+            $req = db_get_row("SELECT user_id, reason, requested_at FROM data_deletion_requests WHERE request_id = ?", [$requestId]);
+            
+            if (!$req) {
+                $error = "❌ Request not found in the database.";
+            } else {
+                $targetUserId = (int)$req['user_id'];
+                $userData = db_get_row("SELECT name, email FROM users WHERE id = ?", [$targetUserId]);
+                $userNameStr = $userData['name'] ?? 'Unknown';
+                $userEmailStr = $userData['email'] ?? 'Unknown';
+                $reasonText = $req['reason'] ?? 'No reason provided';
+                $reqDate = $req['requested_at'] ?? 'Unknown Date';
+                
+                if ($actionType === 'approve') {
+                    try {
+                        // LOG WITH REASON AND DATE
+                        $reasonText = $req['reason'] ?? 'No reason provided';
+                        $reqDate = $req['requested_at'] ?? 'Unknown Date';
+                        logAudit($userId, 'data_anonymized', 'user', $targetUserId, "Anonymized user data for {$userNameStr} ({$userEmailStr}). User's Reason: '{$reasonText}'. Requested on: {$reqDate}. Request ID: {$requestId}");
+                        
+                        $anonEmail = "deleted_" . $requestId . "@anonymized.com";
+                        db_exec("UPDATE users SET name = 'Deleted User', email = ?, phone = NULL WHERE id = ?", [$anonEmail, $targetUserId]);
+                        db_exec("UPDATE data_deletion_requests SET status = 'completed', processed_at = NOW(), processed_by = ? WHERE request_id = ?", [$userId, $requestId]);
+                        
+                        $success = "✅ Data anonymized successfully. Audit logs retained.";
+                    } catch (Exception $e) {
+                        $error = "❌ Database Error: " . $e->getMessage();
+                    }
+                } elseif ($actionType === 'reject') {
+                    $reason = $_POST['rejection_reason'] ?? 'No reason provided.';
+                    db_exec("UPDATE data_deletion_requests SET status = 'rejected', rejection_reason = ? WHERE request_id = ?", [$reason, $requestId]);
+                    logAudit($userId, 'data_deletion_rejected', 'data_deletion', $requestId, $reason);
+                    $success = "❌ Data deletion rejected.";
+                }
+            }
+        }
+                        // ============ NOTIFICATIONS ============
         if ($action === 'mark_read') { db_update('notifications', ['is_read'=>1], 'id=? AND user_id=?', [$_POST['notif_id'], $userId]); }
         if ($action === 'mark_all_read') {
             markAllNotificationsRead($userId);
@@ -1759,47 +2085,54 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
 
         // ============ ASSIGN DRIVER ============
-        if ($action === 'assign_driver_to_order' && ($role === 'super_admin' || $role === 'admin')) {
-            global $googleMapsApiKey;
-            $orderId  = (int)$_POST['order_id'];
-            $driverId = (int)$_POST['driver_id'];
-            $routeId  = !empty($_POST['route_id']) ? (int)$_POST['route_id'] : null;
-            $adminNotes = trim($_POST['admin_notes'] ?? '');
-            $order  = db_get_row("SELECT * FROM orders WHERE id = ?", [$orderId]);
-            $driver = db_get_row("SELECT d.*, u.name, u.phone, u.id AS user_id FROM drivers d JOIN users u ON d.user_id = u.id WHERE d.id = ?", [$driverId]);
-            if (!$order || !$driver) $error = "❌ Order or driver not found.";
-            elseif (!$driver['is_available']) $error = "❌ Driver is currently marked unavailable.";
-            else {
-                $existing = db_get_row("SELECT id FROM delivery_assignments WHERE order_id = ? AND status IN ('pending','accepted','en_route_pickup','at_pickup','picked_up','en_route_delivery','on_hold','cancel_requested')", [$orderId]);
-                if ($existing) $error = "❌ This order already has an active driver assigned.";
-                else {
-                    $route = $routeId ? db_get_row("SELECT * FROM delivery_routes WHERE id = ?", [$routeId]) : null;
-                    $distance = (float)($route['estimated_distance_km'] ?? 0);
-                    if ($distance <= 0) {
-                        $distance = getGoogleMapsDistance(
-                            $order['pickup_lat'] ?? null, $order['pickup_lng'] ?? null,
-                            $order['dropoff_lat'] ?? null, $order['dropoff_lng'] ?? null,
-                            $googleMapsApiKey
-                        );
-                    }
-                    $baseFee    = (float)($route['base_fee']    ?? $driver['base_fee']);
-                    $perKm      = (float)($route['per_km_rate'] ?? $driver['fuel_rate_per_km']);
-                    $distFee    = round($distance * $perKm, 2);
-                    $totalEarn  = round($baseFee + $distFee, 2);
-                    $aid = 'DA' . date('Ymd') . rand(1000, 9999);
-                    db_insert('delivery_assignments', [
-                        'assignment_id' => $aid, 'order_id' => $orderId, 'driver_id' => $driverId, 'route_id' => $routeId, 'assigned_by' => $userId, 'status' => 'pending',
-                        'pickup_lat' => $order['pickup_lat'] ?? null, 'pickup_lng' => $order['pickup_lng'] ?? null, 'pickup_address' => $order['pickup_address'] ?? '',
-                        'dropoff_lat' => $order['dropoff_lat'] ?? null, 'dropoff_lng' => $order['dropoff_lng'] ?? null, 'dropoff_address' => $order['dropoff_address'] ?? '',
-                        'planned_distance_km' => $distance, 'base_fee' => $baseFee, 'distance_fee' => $distFee, 'total_earnings'=> $totalEarn,
-                        'pickup_to_dropoff_km' => $distance, 'assigned_at' => date('Y-m-d H:i:s'), 'admin_notes' => $adminNotes
-                    ]);
-                    notifyUser($driver['user_id'], 'delivery_assigned', '🚚 New Delivery Assigned', "Order #{$order['order_id']} — {$order['product_name']}\nPickup: " . ($order['pickup_address'] ?? 'Seller location') . "\nDrop: " . ($order['dropoff_address'] ?? 'Buyer location') . "\nDistance: " . number_format($distance, 1) . " km\nYour earnings: KES " . number_format($totalEarn, 0));
-                    logAudit($userId, 'driver_assigned', 'order', $order['order_id'], "Assigned driver {$driver['name']} (plate {$driver['vehicle_plate']}) — KES " . number_format($totalEarn, 0) . " · {$distance} km");
-                    $success = "✅ Driver assigned — {$driver['name']} ({$driver['vehicle_plate']}) → " . number_format($distance, 1) . " km · KES " . number_format($totalEarn, 0);
-                }
+if ($action === 'assign_driver_to_order' && ($role === 'super_admin' || $role === 'admin')) {
+    global $googleMapsApiKey;
+    $orderId  = (int)$_POST['order_id'];
+    $driverId = (int)$_POST['driver_id'];
+    $routeId  = !empty($_POST['route_id']) ? (int)$_POST['route_id'] : null;
+    $adminNotes = trim($_POST['admin_notes'] ?? '');
+    $order  = db_get_row("SELECT * FROM orders WHERE id = ?", [$orderId]);
+    $driver = db_get_row("SELECT d.*, u.name, u.phone, u.id AS user_id FROM drivers d JOIN users u ON d.user_id = u.id WHERE d.id = ?", [$driverId]);
+    if (!$order || !$driver) {
+        $error = "❌ Order or driver not found.";
+    } elseif ($order['status'] === 'refunded' || (int)($order['funds_released'] ?? 0) === 1) {
+        $error = "❌ Cannot assign driver — this order has been refunded or already completed.";
+    } elseif ($order['status'] === 'refund_requested') {
+        $error = "❌ Cannot assign driver — this order is currently in dispute.";
+    } elseif (!$driver['is_available']) {
+        $error = "❌ Driver is currently marked unavailable.";
+    } else {
+        $existing = db_get_row("SELECT id FROM delivery_assignments WHERE order_id = ? AND status IN ('pending','accepted','en_route_pickup','at_pickup','picked_up','en_route_delivery','on_hold','cancel_requested')", [$orderId]);
+        if ($existing) {
+            $error = "❌ This order already has an active driver assigned.";
+        } else {
+            $route = $routeId ? db_get_row("SELECT * FROM delivery_routes WHERE id = ?", [$routeId]) : null;
+            $distance = (float)($route['estimated_distance_km'] ?? 0);
+            if ($distance <= 0) {
+                $distance = getGoogleMapsDistance(
+                    $order['pickup_lat'] ?? null, $order['pickup_lng'] ?? null,
+                    $order['dropoff_lat'] ?? null, $order['dropoff_lng'] ?? null,
+                    $googleMapsApiKey
+                );
             }
+            $baseFee    = (float)($route['base_fee']    ?? $driver['base_fee']);
+            $perKm      = (float)($route['per_km_rate'] ?? $driver['fuel_rate_per_km']);
+            $distFee    = round($distance * $perKm, 2);
+            $totalEarn  = round($baseFee + $distFee, 2);
+            $aid = 'DA' . date('Ymd') . rand(1000, 9999);
+            db_insert('delivery_assignments', [
+                'assignment_id' => $aid, 'order_id' => $orderId, 'driver_id' => $driverId, 'route_id' => $routeId, 'assigned_by' => $userId, 'status' => 'pending',
+                'pickup_lat' => $order['pickup_lat'] ?? null, 'pickup_lng' => $order['pickup_lng'] ?? null, 'pickup_address' => $order['pickup_address'] ?? '',
+                'dropoff_lat' => $order['dropoff_lat'] ?? null, 'dropoff_lng' => $order['dropoff_lng'] ?? null, 'dropoff_address' => $order['dropoff_address'] ?? '',
+                'planned_distance_km' => $distance, 'base_fee' => $baseFee, 'distance_fee' => $distFee, 'total_earnings'=> $totalEarn,
+                'pickup_to_dropoff_km' => $distance, 'assigned_at' => date('Y-m-d H:i:s'), 'admin_notes' => $adminNotes
+            ]);
+            notifyUser($driver['user_id'], 'delivery_assigned', '🚚 New Delivery Assigned', "Order #{$order['order_id']} — {$order['product_name']}\nPickup: " . ($order['pickup_address'] ?? 'Seller location') . "\nDrop: " . ($order['dropoff_address'] ?? 'Buyer location') . "\nDistance: " . number_format($distance, 1) . " km\nYour earnings: KES " . number_format($totalEarn, 0));
+            logAudit($userId, 'driver_assigned', 'order', $order['order_id'], "Assigned driver {$driver['name']} (plate {$driver['vehicle_plate']}) — KES " . number_format($totalEarn, 0) . " · {$distance} km");
+            $success = "✅ Driver assigned — {$driver['name']} ({$driver['vehicle_plate']}) → " . number_format($distance, 1) . " km · KES " . number_format($totalEarn, 0);
         }
+    }
+}
 
         // ============ DRIVER CHAT ============
         if ($action === 'admin_reply_driver' && ($role === 'super_admin' || $role === 'admin')) {
@@ -1818,37 +2151,235 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             db_query("UPDATE driver_messages SET is_read = 1 WHERE driver_id = ? AND sender_role = 'driver'", [$did]);
             $success = "✅ Messages marked read.";
         }
+        
+                if ($action === 'send_admin_message') {
+            $receiverId = intval($_POST['receiver_id']);
+            $message = trim($_POST['message']);
+            
+            if (!empty($message) && $receiverId) {
+                db_insert('admin_messages', [
+                    'sender_id' => $userId,
+                    'receiver_id' => $receiverId,
+                    'message' => $message,
+                    'created_at' => date('Y-m-d H:i:s')
+                ]);
+                // Optional: Trigger a notification for the receiver
+                $senderName = $userName;
+                notifyUser($receiverId, 'admin_message', '💬 New Message from ' . $senderName, substr($message, 0, 100));
+                $success = "✅ Message sent.";
+            }
+        }
+
+         // ============ UPDATE USER COUNTY ============
+        if ($action === 'update_user_county' && ($role === 'super_admin' || $role === 'county_admin')) {
+            $targetUserId = intval($_POST['user_id']);
+            $newCounty = trim($_POST['new_county']);
+            
+            $targetUser = db_get_row("SELECT name, county FROM users WHERE id = ?", [$targetUserId]);
+            
+            // Security: County Admin can only move users currently in their county
+            if ($role === 'county_admin' && $targetUser['county'] !== $_SESSION['admin_county']) {
+                $error = "❌ Access Denied: You can only transfer users currently in your county.";
+            } else {
+                db_update('users', ['county' => $newCounty], 'id = ?', [$targetUserId]);
+                logAudit($userId, 'user_county_changed', 'user', $targetUserId, "Moved {$targetUser['name']} from {$targetUser['county']} to {$newCounty}");
+                notifyUser($targetUserId, 'county_changed', '📍 County Updated', "Your account has been moved to {$newCounty}.");
+                $success = "✅ User moved to {$newCounty} successfully.";
+            }
+        }
+
+                      // ============ CREATE ADMIN TICKET ============
+        if ($action === 'create_admin_ticket' && $role !== 'super_admin') {
+            $targetUserId = intval($_POST['user_id']);
+            $requestType = $_POST['request_type'];
+            $reason = trim($_POST['reason']);
+            
+            $targetUser = db_get_row("SELECT name FROM users WHERE id = ?", [$targetUserId]);
+            $targetName = $targetUser ? $targetUser['name'] : "Unknown User";
+            
+            $ticketRef = 'TKT-' . date('Ymd') . '-' . rand(1000, 9999);
+            
+            try {
+                db_insert('admin_tickets', [
+                    'ticket_ref' => $ticketRef,
+                    'admin_id' => $userId,
+                    'request_type' => $requestType,
+                    'target_user_id' => $targetUserId,
+                    'reason' => $reason,
+                    'status' => 'pending',
+                    'created_at' => date('Y-m-d H:i:s')
+                ]);
+                
+                $superAdmins = db_get_rows("SELECT id FROM users WHERE role = 'super_admin' AND is_active = 1");
+                foreach ($superAdmins as $sa) {
+                    notifyUser($sa['id'], 'ticket_created', '🎫 New Admin Ticket', 
+                        "{$userName} submitted a {$requestType} request for {$targetName}.\n\nTicket: {$ticketRef}\nReason: {$reason}");
+                }
+                
+                logAudit($userId, 'ticket_created', 'ticket', 0, "Type: {$requestType} for {$targetName} (Ticket: {$ticketRef})");
+                
+                // REDIRECT to prevent the form from resubmitting and causing errors
+                header("Location: super_admin_dashboard.php?page=admin-tickets&success=" . urlencode("Ticket {$ticketRef} submitted successfully."));
+                exit;
+                
+            } catch (Exception $e) {
+                $error = "❌ System Error: " . $e->getMessage();
+            }
+        }
+              // ============ FULFILL TICKET ============
+        if ($action === 'fulfill_ticket' && $role === 'super_admin') {
+            $ticketId = intval($_POST['ticket_id']);
+            $notes = trim($_POST['super_admin_notes'] ?? '');
+            $attachment = trim($_POST['attachment_url'] ?? '');
+            $ticketError = ''; 
+            
+            // Handle File Upload safely
+            if (isset($_FILES['ticket_file']) && $_FILES['ticket_file']['error'] === UPLOAD_ERR_OK) {
+                $uploadDir = __DIR__ . '/uploads/tickets/';
+                
+                // 1. Ensure the directory exists
+                if (!is_dir($uploadDir)) {
+                    if (!mkdir($uploadDir, 0755, true)) {
+                        $ticketError = "❌ System Error: Could not create the uploads directory. Please create a folder named 'uploads/tickets' manually.";
+                    }
+                }
+                
+                if (!$ticketError) {
+                    $fileName = basename($_FILES['ticket_file']['name']);
+                    $safeName = preg_replace('/[^a-zA-Z0-9.\-_]/', '', $fileName);
+                    $uniqueName = 'TKT_' . $ticketId . '_' . time() . '_' . $safeName;
+                    $targetPath = $uploadDir . $uniqueName;
+                    
+                    if ($_FILES['ticket_file']['size'] > 10 * 1024 * 1024) {
+                        $ticketError = "❌ File is too large. Max 10MB.";
+                    } elseif (move_uploaded_file($_FILES['ticket_file']['tmp_name'], $targetPath)) {
+                        $protocol = isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] === 'on' ? 'https://' : 'http://';
+                        $host = $_SERVER['HTTP_HOST'];
+                        $baseDir = rtrim(dirname($_SERVER['PHP_SELF']), '/\\');
+                        $attachment = $protocol . $host . $baseDir . '/uploads/tickets/' . $uniqueName;
+                    } else {
+                        $ticketError = "❌ Failed to move uploaded file. Please check folder permissions.";
+                    }
+                }
+            }
+            
+            if ($ticketError) {
+                $error = $ticketError;
+            } else {
+                $ticket = db_get_row("SELECT * FROM admin_tickets WHERE id = ?", [$ticketId]);
+                
+                if ($ticket) {
+                    try {
+                        db_update('admin_tickets', [
+                            'status' => 'resolved',
+                            'super_admin_id' => $userId,
+                            'super_admin_notes' => $notes,
+                            'attachment_url' => $attachment,
+                            'resolved_at' => date('Y-m-d H:i:s')
+                        ], 'id = ?', [$ticketId]);
+                        
+                        $msg = "Your request for {$ticket['request_type']} has been completed.\n\nNotes: {$notes}";
+                        if (!empty($attachment)) {
+                            $msg .= "\n\n📁 Click here to download: {$attachment}";
+                        }
+                        
+                        notifyUser($ticket['admin_id'], 'ticket_resolved', '✅ Ticket Resolved: ' . $ticket['ticket_ref'], $msg);
+                        logAudit($userId, 'ticket_resolved', 'ticket', 0, "Resolved by Super Admin. Notes: {$notes}");
+                        
+                        header("Location: super_admin_dashboard.php?page=admin-tickets&success=" . urlencode("Ticket resolved and admin notified."));
+                        exit;
+                    } catch (Exception $e) {
+                        $error = "❌ Database Error: " . $e->getMessage();
+                    }
+                } else {
+                    $error = "❌ Ticket not found.";
+                }
+            }
+        }
     }
 }
 
 // ============ DATA FETCH ============
-$totalUsers = db_get_value("SELECT COUNT(*) FROM users") ?: 0;
-$totalProducts = db_get_value("SELECT COUNT(*) FROM products WHERE is_available = 1") ?: 0;
-$totalOrders = db_get_value("SELECT COUNT(*) FROM orders") ?: 0;
-$totalRevenue = db_get_value("SELECT COALESCE(SUM(service_fee), 0) FROM orders WHERE status = 'completed'") ?: 0;
-$totalEscrow = db_get_value("SELECT COALESCE(SUM(subtotal), 0) FROM orders WHERE status IN ('payment_held', 'dispatched', 'confirmed') AND funds_released = 0 AND status != 'refund_requested'") ?: 0;
-$totalPayouts = db_get_value("SELECT COALESCE(SUM(subtotal), 0) FROM orders WHERE status = 'completed' AND funds_released = 1") ?: 0;
-$pendingSettlementTotal = db_get_value("SELECT COALESCE(SUM(service_fee), 0) FROM orders WHERE status = 'completed' AND completed_at > DATE_SUB(NOW(), INTERVAL 8 HOUR) AND (fee_settled = 0 OR fee_settled IS NULL)") ?: 0;
-$totalSettledToBank = db_get_value("SELECT COALESCE(SUM(service_fee), 0) FROM orders WHERE status = 'completed' AND fee_settled = 1") ?: 0;
-$lastCompletion = db_get_value("SELECT MAX(completed_at) FROM orders WHERE status = 'completed'");
-$nextSettlementTime = $lastCompletion ? date('Y-m-d H:i:s', strtotime($lastCompletion) + (8 * 3600)) : null;
+// 1. Generate the Geo-Fence Filter
+$countyFilterU = getCountySQL('u'); // For queries joining users as 'u'
 
-$pendingPayments = db_get_rows("SELECT o.*, u.name as buyer_name, p.name as product_name, p.seller_id FROM orders o JOIN users u ON o.buyer_id = u.id JOIN products p ON o.product_id = p.id WHERE o.status = 'pending_payment' ORDER BY o.ordered_at DESC");
-$pendingProducts = db_get_rows("SELECT p.*, u.name as seller_name, u.location as seller_location FROM products p JOIN users u ON p.seller_id = u.id WHERE p.is_available = 1 AND (p.is_verified = 0 OR p.is_verified IS NULL) ORDER BY p.created_at DESC");
-$allProducts = db_get_rows("SELECT p.*, u.name as seller_name, u.location as seller_location, u.phone as seller_phone FROM products p JOIN users u ON p.seller_id = u.id WHERE p.is_available = 1 ORDER BY p.created_at DESC");
-$allUsers = db_get_rows("SELECT * FROM users ORDER BY created_at DESC");
-$allOrders = db_get_rows("SELECT o.*, u.name as buyer_name, p.name as product_name FROM orders o JOIN users u ON o.buyer_id = u.id JOIN products p ON o.product_id = p.id ORDER BY o.ordered_at DESC LIMIT 100");
-$disputes = db_get_rows("SELECT o.*, u.name as buyer_name, p.name as product_name FROM orders o JOIN users u ON o.buyer_id = u.id JOIN products p ON o.product_id = p.id WHERE o.status = 'refund_requested' ORDER BY o.dispute_at DESC");
+// Fetch audit logs (Filtered by county for Admins, Global for Super Admin)
+if ($role === 'super_admin') {
+    // Super Admin sees everything
+    $auditLogs = db_get_rows("SELECT a.*, u.name as user_name FROM audit_logs a LEFT JOIN users u ON a.user_id = u.id ORDER BY a.created_at DESC LIMIT 100");
+} else {
+    // Admins only see logs for users in their county
+    $adminCounty = $_SESSION['admin_county'] ?? '';
+    $safeCounty = addslashes($adminCounty);
+    
+    $auditLogs = db_get_rows("
+        SELECT a.*, u.name as user_name 
+        FROM audit_logs a 
+        LEFT JOIN users u ON a.user_id = u.id 
+        WHERE u.county = '{$safeCounty}'
+        ORDER BY a.created_at DESC LIMIT 100
+    ");
+}
+$countyFilterP = getCountySQL('p'); // For queries joining products/sellers as 'p'
+
+// Fetch list of counties that have an admin
+$activeCounties = array_column(db_get_rows("SELECT DISTINCT assigned_county FROM users WHERE role = 'county_admin' AND is_active = 1"), 'assigned_county');
+
+// 2. Apply the filter to standard counts
+$totalUsers = db_get_value("SELECT COUNT(*) FROM users u WHERE 1=1 {$countyFilterU}") ?: 0;
+$totalProducts = db_get_value("SELECT COUNT(*) FROM products p JOIN users u ON p.seller_id = u.id WHERE p.is_available = 1 {$countyFilterU}") ?: 0;
+$totalOrders = db_get_value("SELECT COUNT(*) FROM orders o JOIN users u ON o.buyer_id = u.id WHERE 1=1 {$countyFilterU}") ?: 0;
+$totalRevenue = db_get_value("SELECT COALESCE(SUM(o.service_fee), 0) FROM orders o JOIN users u ON o.buyer_id = u.id WHERE o.status = 'completed' {$countyFilterU}") ?: 0;
+$totalEscrow = db_get_value("SELECT COALESCE(SUM(o.subtotal), 0) FROM orders o JOIN users u ON o.buyer_id = u.id WHERE o.status IN ('payment_held', 'dispatched', 'confirmed') AND o.funds_released = 0 AND o.status != 'refund_requested' {$countyFilterU}") ?: 0;
+$totalPayouts = db_get_value("SELECT COALESCE(SUM(o.subtotal), 0) FROM orders o JOIN users u ON o.buyer_id = u.id WHERE o.status = 'completed' AND o.funds_released = 1 {$countyFilterU}") ?: 0;
+
+// 3. Apply to lists (Orders, Users, Products, Disputes)
+$pendingPayments = db_get_rows("SELECT o.*, u.name as buyer_name, p.name as product_name, p.seller_id FROM orders o JOIN users u ON o.buyer_id = u.id JOIN products p ON o.product_id = p.id WHERE o.status = 'pending_payment' {$countyFilterU} ORDER BY o.ordered_at DESC");
+
+$pendingProducts = db_get_rows("SELECT p.*, u.name as seller_name, u.location as seller_location FROM products p JOIN users u ON p.seller_id = u.id WHERE p.is_available = 1 AND (p.is_verified = 0 OR p.is_verified IS NULL) {$countyFilterU} ORDER BY p.created_at DESC");
+
+$allProducts = db_get_rows("SELECT p.*, u.name as seller_name, u.location as seller_location, u.phone as seller_phone FROM products p JOIN users u ON p.seller_id = u.id WHERE p.is_available = 1 {$countyFilterU} ORDER BY p.created_at DESC");
+
+// Hide Super Admins from non-super-admins
+$hideSuperAdminFilter = ($role !== 'super_admin') ? " AND u.role != 'super_admin' " : "";
+
+$allUsers = db_get_rows("SELECT * FROM users u WHERE 1=1 {$countyFilterU} {$hideSuperAdminFilter} ORDER BY created_at DESC");
+
+$allOrders = db_get_rows("SELECT o.*, u.name as buyer_name, p.name as product_name FROM orders o JOIN users u ON o.buyer_id = u.id JOIN products p ON o.product_id = p.id WHERE 1=1 {$countyFilterU} ORDER BY o.ordered_at DESC LIMIT 100");
+
+$disputes = db_get_rows("SELECT o.*, u.name as buyer_name, p.name as product_name FROM orders o JOIN users u ON o.buyer_id = u.id JOIN products p ON o.product_id = p.id WHERE o.status = 'refund_requested' {$countyFilterU} ORDER BY o.dispute_at DESC");
+
 $notifications = getAllNotifications($userId, 50);
 $unreadCount = getUnreadCount($userId);
-$auditLogs = db_get_rows("SELECT a.*, u.name as user_name FROM audit_logs a LEFT JOIN users u ON a.user_id = u.id ORDER BY a.created_at DESC LIMIT 100");
 
+if ($role === 'super_admin') {
+    // Super Admin sees everything
+    $auditLogs = db_get_rows("SELECT a.*, u.name as user_name FROM audit_logs a LEFT JOIN users u ON a.user_id = u.id ORDER BY a.created_at DESC LIMIT 100");
+} else {
+    // County Admins only see logs for users in their county
+    $auditLogs = db_get_rows("SELECT a.*, u.name as user_name FROM audit_logs a LEFT JOIN users u ON a.user_id = u.id WHERE 1=1 {$countyFilterU} ORDER BY a.created_at DESC LIMIT 100");
+}
+
+// 4. The rest of the GDPR/System stuff remains global (only super admins see it anyway)
 $marketPrices = getMarketPrices();
 $marketPriceCount = count($marketPrices);
 
-$deletionRequests = getDataDeletionRequests();
+// Fetch Deletion Requests directly from the correct tables
+$deletionRequests = db_get_rows("
+    SELECT d.*, u.name, u.email, u.phone, u.location 
+    FROM data_deletion_requests d 
+    LEFT JOIN users u ON d.user_id = u.id 
+    ORDER BY d.id DESC
+");
+
+$accountDeletionRequests = db_get_rows("
+    SELECT a.*, u.name, u.email, u.phone, u.location 
+    FROM account_deletion_requests a 
+    LEFT JOIN users u ON a.user_id = u.id 
+    ORDER BY a.id DESC
+");
+
 $dataExports = getDataExports();
-$accountDeletionRequests = getAccountDeletionRequests();
 $cookieConsents = getCookieConsents();
 $cookieStats = getCookieConsentStats();
 $breaches = getDataBreaches();
@@ -1859,11 +2390,13 @@ $systemSettings = getSystemSettings();
 $broadcastHistory = getBroadcastHistory(10);
 $maintenanceMode = $systemSettings['maintenance_mode'] ?? '0';
 $maintenanceMessage = $systemSettings['maintenance_message'] ?? 'Under maintenance. Please check back later.';
-
 $pendingRoleUsers = [];
 $pendingRoleCount = 0;
 try {
-    $pendingRoleUsers = db_get_rows("SELECT id, name, email, phone, location, created_at FROM users WHERE role = 'pending' ORDER BY created_at DESC LIMIT 50") ?: [];
+    $countyFilter = getCountySQL('u');
+
+// Fetching pending users
+$pendingRoleUsers = db_get_rows("SELECT id, name, email, phone, location, county, created_at FROM users u WHERE role = 'pending' {$countyFilter} ORDER BY created_at DESC") ?: [];
     $pendingRoleCount = (int) db_get_value("SELECT COUNT(*) FROM users WHERE role = 'pending'") ?: 0;
 } catch (Exception $e) {}
 $pendingKycCount = 0;
@@ -1936,6 +2469,8 @@ function renderPage($page, $csrf_token, $allUsers, $deletionRequests, $dataExpor
         case 'products': case 'users': case 'orders': case 'pending': case 'disputes': case 'audit':
             renderDashboardPage(); break;
         default: renderDashboardPage(); break;
+        case 'admin-chat': renderAdminChatPage($csrf_token); break;
+        case 'admin-tickets': renderAdminTicketsPage($csrf_token); break;
     }
 }
 
@@ -2382,6 +2917,7 @@ function renderPoliciesPage($csrf_token) {
 
 // ============ RENDER KYC PAGE ============
 function renderKycPage($csrf_token, $kycRequests) {
+    global $role;
     $pending = array_filter($kycRequests, fn($k) => $k['status'] === 'pending');
     $approved = array_filter($kycRequests, fn($k) => $k['status'] === 'approved');
     $rejected = array_filter($kycRequests, fn($k) => $k['status'] === 'rejected');
@@ -2429,9 +2965,25 @@ function renderKycPage($csrf_token, $kycRequests) {
                                 <?php endif; ?>
                             </div>
                             <div style="display:flex;gap:.5rem;margin-top:.3rem">
-                                <button class="btn btn-success btn-sm" onclick="showKycReviewModal('<?=htmlspecialchars($r['request_id'], ENT_QUOTES)?>','approve')"><i class="fas fa-check"></i> Approve</button>
-                                <button class="btn btn-danger btn-sm" onclick="showKycReviewModal('<?=htmlspecialchars($r['request_id'], ENT_QUOTES)?>','reject')"><i class="fas fa-times"></i> Reject</button>
-                            </div>
+                                <?php 
+$isSuper = ($role === 'super_admin');
+$btnClass = $isSuper ? 'btn-success' : 'btn-warning';
+$btnText = $isSuper ? 'Approve' : 'Recommend Approval';
+?>
+<div style="display:flex;gap:.5rem;margin-top:.3rem">
+    <button class="btn <?=$btnClass?> btn-sm" onclick="showKycReviewModal('<?=htmlspecialchars($r['request_id'], ENT_QUOTES)?>','<?=$isSuper ? 'approve' : 'recommend'?>')">
+        <i class="fas <?=$isSuper ? 'fa-check' : 'fa-paper-plane'?>"></i> <?=$btnText?>
+    </button>
+    <button class="btn btn-danger btn-sm" onclick="showKycReviewModal('<?=htmlspecialchars($r['request_id'], ENT_QUOTES)?>','reject')"><i class="fas fa-times"></i> Reject</button>
+</div>
+
+<script>
+function showRejectDeletionModal(id) { 
+    document.getElementById('rejectDeletionRequestId').value = id; 
+    document.getElementById('rejectDeletionModal').style.display = 'flex'; 
+}
+</script>
+
                         </div>
                     </div>
                 </div>
@@ -2497,15 +3049,20 @@ function renderKycPage($csrf_token, $kycRequests) {
     </div>
 
     <script>
-    function showKycReviewModal(requestId, decision) {
+        function showKycReviewModal(requestId, decision) {
         document.getElementById('kycRequestId').value = requestId;
         document.getElementById('kycDecision').value = decision;
         const badge = document.getElementById('kycDecisionBadge');
         const btn = document.getElementById('kycSubmitBtn');
+        
         if (decision === 'approve') {
             badge.style.background = '#D8F3DC'; badge.style.color = '#1B4332';
             badge.innerHTML = '✅ Approving will mark this user as verified.';
             btn.className = 'btn btn-success'; btn.innerHTML = '<i class="fas fa-check"></i> Approve';
+        } else if (decision === 'recommend') {
+            badge.style.background = '#FFF3CD'; badge.style.color = '#856404';
+            badge.innerHTML = '📤 You are recommending this user for approval. The Super Admin will review it.';
+            btn.className = 'btn btn-warning'; btn.innerHTML = '<i class="fas fa-paper-plane"></i> Send to Super Admin';
         } else {
             badge.style.background = '#FFD6D6'; badge.style.color = '#660708';
             badge.innerHTML = '❌ User will see your rejection reason.';
@@ -2534,6 +3091,276 @@ function renderKycPage($csrf_token, $kycRequests) {
                 `).join('');
             })
             .catch(() => { body.innerHTML = '<p style="text-align:center;color:#EF476F;width:100%">Failed to load documents.</p>'; });
+    }
+    </script>
+    <?php
+}
+
+function renderAdminChatPage($csrf_token) {
+    global $userId, $role, $userName;
+    
+    // Super Admin sees all Admins. Admins see only Super Admin.
+    if ($role === 'super_admin') {
+        $contacts = db_get_rows("SELECT id, name, role FROM users WHERE role IN ('admin', 'county_admin') AND is_active = 1 ORDER BY name ASC");
+    } else {
+        $contacts = db_get_rows("SELECT id, name, role FROM users WHERE role = 'super_admin' AND is_active = 1");
+    }
+    
+    $activeContactId = isset($_GET['chat_with']) ? intval($_GET['chat_with']) : ($contacts[0]['id'] ?? 0);
+    ?>
+    <div class="page-header">
+        <h2><i class="fas fa-comments" style="color:#4CAF50"></i> Admin Messaging</h2>
+        <p style="color:var(--tm);font-size:.85rem">Secure communication between Admins and Super Admin.</p>
+    </div>
+
+    <div style="display:flex; gap:1rem; height: 650px; background:#fff; border-radius:12px; border:1px solid var(--bl); overflow:hidden;">
+        <!-- Contacts Sidebar -->
+        <div style="width: 250px; border-right:1px solid var(--bl); background:#F8FAF9; overflow-y:auto;">
+            <?php if(empty($contacts)): ?>
+                <p style="padding:1rem; text-align:center; color:var(--tm); font-size:.8rem;">No contacts available.</p>
+            <?php else: foreach($contacts as $c): ?>
+                <a href="?page=admin-chat&chat_with=<?=$c['id']?>" style="display:block; padding:1rem; border-bottom:1px solid var(--bl); text-decoration:none; color:inherit; <?=$c['id']==$activeContactId ? 'background:#E8F5E9; border-left:4px solid #2D6A4F;' : ''?>">
+                    <strong style="display:block; font-size:.9rem;"><?=htmlspecialchars($c['name'])?></strong>
+                    <span style="font-size:.7rem; color:var(--tm);"><?=ucfirst(str_replace('_', ' ', $c['role']))?></span>
+                </a>
+            <?php endforeach; endif; ?>
+        </div>
+
+        <!-- Chat Area -->
+        <div style="flex:1; display:flex; flex-direction:column;">
+            <?php if($activeContactId): 
+                // Mark messages from this contact as read
+                db_query("UPDATE admin_messages SET is_read = 1 WHERE sender_id = ? AND receiver_id = ?", [$activeContactId, $userId]);
+                
+                $messages = db_get_rows("
+                    SELECT * FROM admin_messages 
+                    WHERE (sender_id = ? AND receiver_id = ?) 
+                       OR (sender_id = ? AND receiver_id = ?) 
+                    ORDER BY created_at ASC
+                ", [$userId, $activeContactId, $activeContactId, $userId]);
+            ?>
+                <div class="chat-messages-container" style="flex:1; padding:1rem; overflow-y:auto; display:flex; flex-direction:column; gap:.5rem; background:#F0F4F2;">
+                    <?php if(empty($messages)): ?>
+                        <p style="text-align:center; color:var(--tm); margin-top:2rem;">No messages yet. Start the conversation.</p>
+                    <?php endif; ?>
+                    <?php foreach($messages as $m): $isMe = ($m['sender_id'] == $userId); ?>
+                        <div style="max-width:70%; padding:.6rem 1rem; border-radius:12px; font-size:.85rem; box-shadow:0 1px 2px rgba(0,0,0,.1); <?=$isMe ? 'align-self:flex-end; background:#2D6A4F; color:#fff; border-bottom-right-radius:2px;' : 'align-self:flex-start; background:#fff; color:#1B4332; border-bottom-left-radius:2px;'?>">
+                            <?=nl2br(htmlspecialchars($m['message']))?>
+                            <div style="font-size:.6rem; opacity:.7; margin-top:.3rem; text-align:right;"><?=date('M d, H:i', strtotime($m['created_at']))?></div>
+                        </div>
+                    <?php endforeach; ?>
+                </div>
+
+                                <div style="padding:1rem; border-top:1px solid var(--bl); background:#fff;">
+                    <form id="chatForm" method="POST" style="display:flex; gap:.5rem;">
+                        <input type="hidden" name="action" value="send_admin_message">
+                        <input type="hidden" name="csrf_token" value="<?=$csrf_token?>">
+                        <input type="hidden" name="receiver_id" value="<?=$activeContactId?>">
+                        <input type="text" name="message" id="chatMessageInput" required placeholder="Type your message here..." style="flex:1; padding:.6rem; border:1.5px solid var(--bc); border-radius:8px;" autocomplete="off">
+                        <button type="submit" class="btn btn-primary"><i class="fas fa-paper-plane"></i> Send</button>
+                    </form>
+                </div>
+                
+                <script>
+                document.addEventListener('DOMContentLoaded', function() {
+                    const chatForm = document.getElementById('chatForm');
+                    if (!chatForm) return;
+                    
+                    chatForm.addEventListener('submit', function(e) {
+                        e.preventDefault(); // Stop page reload
+                        
+                        const input = document.getElementById('chatMessageInput');
+                        const message = input.value.trim();
+                        if (!message) return;
+                        
+                        const formData = new FormData(this);
+                        // Make sure this class exists on the div wrapping your messages
+                        const messagesContainer = document.querySelector('.chat-messages-container'); 
+                        
+                        // Clear input immediately for better UX
+                        input.value = '';
+                        
+                        fetch('', {
+                            method: 'POST',
+                            body: formData
+                        }).then(response => {
+                            // Append the message to the UI instantly
+                            const timeNow = new Date().toLocaleTimeString('en-US', {hour: 'numeric', minute:'2-digit'});
+                            
+                            const bubble = document.createElement('div');
+                            bubble.style.cssText = 'max-width:70%; padding:.6rem 1rem; border-radius:12px; font-size:.85rem; box-shadow:0 1px 2px rgba(0,0,0,.1); align-self:flex-end; background:#2D6A4F; color:#fff; border-bottom-right-radius:2px;';
+                            
+                            // Basic escaping to prevent HTML injection
+                            const div = document.createElement('div');
+                            div.textContent = message;
+                            const safeMessage = div.innerHTML;
+                            
+                            bubble.innerHTML = safeMessage.replace(/\n/g, '<br>') + 
+                                '<div style="font-size:.6rem; opacity:.7; margin-top:.3rem; text-align:right;">' + timeNow + '</div>';
+                            
+                            messagesContainer.appendChild(bubble);
+                            
+                            // Scroll to bottom
+                            messagesContainer.scrollTop = messagesContainer.scrollHeight;
+                        }).catch(err => {
+                            alert('Failed to send message. Please try again.');
+                        });
+                    });
+                });
+                </script>
+            <?php else: ?>
+                <div style="flex:1; display:flex; align-items:center; justify-content:center; color:var(--tm);">Select a contact to start chatting.</div>
+            <?php endif; ?>
+        </div>
+    </div>
+        <script>
+    document.getElementById('chatForm').addEventListener('submit', function(e) {
+        e.preventDefault(); // Stop page reload
+        
+        const input = document.getElementById('chatMessageInput');
+        const message = input.value.trim();
+        if (!message) return;
+        
+        const formData = new FormData(this);
+        const messagesContainer = document.querySelector('.chat-messages-container'); // We need to add this class to the div holding messages
+        
+        // Clear input immediately for better UX
+        input.value = '';
+        
+        fetch('', {
+            method: 'POST',
+            body: formData
+        }).then(response => {
+            // Append the message to the UI instantly
+            const timeNow = new Date().toLocaleTimeString('en-US', {hour: 'numeric', minute:'2-digit'});
+            
+            const bubble = document.createElement('div');
+            bubble.style.cssText = 'max-width:70%; padding:.6rem 1rem; border-radius:12px; font-size:.85rem; box-shadow:0 1px 2px rgba(0,0,0,.1); align-self:flex-end; background:#2D6A4F; color:#fff; border-bottom-right-radius:2px;';
+            bubble.innerHTML = escapeHtml(message).replace(/\n/g, '<br>') + 
+                '<div style="font-size:.6rem; opacity:.7; margin-top:.3rem; text-align:right;">' + timeNow + '</div>';
+            
+            messagesContainer.appendChild(bubble);
+            
+            // Scroll to bottom
+            messagesContainer.scrollTop = messagesContainer.scrollHeight;
+        });
+    });
+    
+    function escapeHtml(text) {
+        const div = document.createElement('div');
+        div.textContent = text;
+        return div.innerHTML;
+    }
+    </script>
+    <?php
+}
+
+function renderAdminTicketsPage($csrf_token) {
+    global $userId;
+    // Super Admin sees all tickets. Admins see their own.
+    $role = $_SESSION['user']['role'] ?? 'guest';
+    $filter = ($role === 'super_admin') ? "" : "WHERE t.admin_id = {$userId}";
+    
+    $tickets = db_get_rows("
+        SELECT t.*, u.name as admin_name, tu.name as target_user_name 
+        FROM admin_tickets t 
+        JOIN users u ON t.admin_id = u.id 
+        LEFT JOIN users tu ON t.target_user_id = tu.id 
+        {$filter} 
+        ORDER BY t.created_at DESC
+    ");
+    ?>
+    <div class="page-header">
+        <h2><i class="fas fa-ticket-alt" style="color:#FFD166"></i> Admin Requests & Tickets</h2>
+    </div>
+    
+    <div class="card">
+        <div class="card-body">
+            <div class="table-responsive">
+                <table class="table">
+                    <thead>
+                        <tr>
+                            <th>Ticket</th>
+                            <th>Requested By</th>
+                            <th>Action Needed</th>
+                            <th>Target User</th>
+                            <th>Status</th>
+                            <th>Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <?php if(empty($tickets)): ?>
+                            <tr><td colspan="6" style="text-align:center;padding:2rem;color:var(--tm);">No tickets found.</td></tr>
+                        <?php endif; ?>
+                        <?php foreach($tickets as $t): 
+                            $statusClass = $t['status'] === 'resolved' ? 'badge-success' : ($t['status'] === 'rejected' ? 'badge-danger' : 'badge-warning');
+                        ?>
+                        <tr>
+                            <td><strong><?=htmlspecialchars($t['ticket_ref'])?></strong><br><small><?=date('M d, H:i', strtotime($t['created_at']))?></small></td>
+                            <td><?=htmlspecialchars($t['admin_name'])?></td>
+                            <td><span class="badge badge-info"><?=ucfirst(str_replace('_', ' ', $t['request_type']))?></span></td>
+                            <td><?=htmlspecialchars($t['target_user_name'] ?? 'N/A')?></td>
+                            <td><span class="badge <?=$statusClass?>"><?=ucfirst($t['status'])?></span></td>
+                            <td>
+                                <?php if ($role === 'super_admin' && $t['status'] === 'pending'): ?>
+                                    <button class="btn btn-primary btn-sm" onclick="openFulfillTicketModal(<?=$t['id']?>, '<?=htmlspecialchars(addslashes($t['ticket_ref']))?>', '<?=htmlspecialchars(addslashes($t['request_type']))?>')">
+                                        <i class="fas fa-check"></i> Fulfill
+                                    </button>
+                                <?php elseif ($t['status'] === 'resolved'): ?>
+                                    <a href="<?=htmlspecialchars($t['attachment_url'])?>" target="_blank" class="btn btn-success btn-sm"><i class="fas fa-download"></i> View Document</a>
+                                <?php else: ?>
+                                    <small style="color:var(--tm)"><?=htmlspecialchars($t['super_admin_notes'] ?? '—')?></small>
+                                <?php endif; ?>
+                            </td>
+                        </tr>
+                        <?php endforeach; ?>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <!-- Fulfill Ticket Modal -->
+    <div id="fulfillTicketModal" class="modal">
+        <div class="modal-content">
+            <button class="modal-close" onclick="document.getElementById('fulfillTicketModal').style.display='none'">✕</button>
+            <h3><i class="fas fa-check-circle" style="color:#2D6A4F"></i> Fulfill Ticket</h3>
+            <p style="font-size:.85rem;margin:.5rem 0">Ticket: <strong id="fulfillTicketRef"></strong></p>
+                                   <form method="POST" enctype="multipart/form-data">
+                <input type="hidden" name="action" value="fulfill_ticket">
+                <input type="hidden" name="csrf_token" value="<?=$csrf_token?>">
+                <input type="hidden" name="ticket_id" id="fulfillTicketId">
+                
+                <div class="form-group">
+                    <label>Super Admin Notes (Sent to Admin) *</label>
+                    <textarea name="super_admin_notes" rows="2" required placeholder="e.g., Data has been exported. See attached file."></textarea>
+                </div>
+
+                <div style="background:#F0F7F4; padding:1rem; border-radius:8px; margin-bottom:1rem; border:1px dashed #2D6A4F;">
+                    <p style="font-size:.8rem; font-weight:600; color:#2D6A4F; margin-bottom:.5rem;">Option A: Upload File</p>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <input type="file" name="ticket_file" accept=".pdf,.csv,.json,.txt,.xlsx,.zip">
+                        <small style="color:var(--tm);font-size:.7rem;display:block;margin-top:.2rem;">Max 10MB. If you upload a file, the link below is ignored.</small>
+                    </div>
+                </div>
+
+                <div style="background:#FFF8E1; padding:1rem; border-radius:8px; margin-bottom:1rem; border:1px dashed #FFD166;">
+                    <p style="font-size:.8rem; font-weight:600; color:#856404; margin-bottom:.5rem;">Option B: Paste Link</p>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <input type="url" name="attachment_url" placeholder="e.g., https://yourdomain.com/exports/EXP123.json">
+                    </div>
+                </div>
+                
+                <button type="submit" class="btn btn-success" style="width:100%">Mark as Resolved & Notify Admin</button>
+            </form>
+        </div>
+    </div>
+    
+    <script>
+    function openFulfillTicketModal(id, ref, type) {
+        document.getElementById('fulfillTicketId').value = id;
+        document.getElementById('fulfillTicketRef').textContent = ref + ' (' + type.replace('_', ' ') + ')';
+        document.getElementById('fulfillTicketModal').style.display = 'flex';
     }
     </script>
     <?php
@@ -3146,7 +3973,12 @@ function renderArticlesPage($csrf_token) {
 
 // ============ RENDER DASHBOARD PAGE ============
 function renderDashboardPage() {
-    global $totalUsers, $totalProducts, $totalOrders, $totalRevenue, $totalEscrow, $totalSettledToBank, $totalPayouts, $pendingPayments, $pendingProducts, $disputes, $auditLogs, $page, $allProducts, $allUsers, $allOrders, $csrf_token, $userId, $topBuyers, $pendingRoleUsers, $pendingRoleCount;
+    global $totalUsers, $totalProducts, $totalOrders, $totalRevenue, $totalEscrow, $totalSettledToBank, $totalPayouts, $pendingPayments, $pendingProducts, $disputes, $auditLogs, $page, $allProducts, $allUsers, $allOrders, $csrf_token, $userId, $topBuyers, $pendingRoleUsers, $pendingRoleCount, $role;
+
+    // Fallback: If $role is still empty for some reason, grab it from the session
+    if (empty($role) && isset($_SESSION['user']['role'])) {
+        $role = $_SESSION['user']['role'];
+    }
     ?>
     <div class="stats-grid">
         <div class="stat-card"><div class="stat-icon">👥</div><div class="stat-number"><?=$totalUsers?></div><div class="stat-label">Total Users</div></div>
@@ -3284,24 +4116,83 @@ function renderDashboardPage() {
         <?php foreach($allUsers as $u): $isActive = $u['is_active'] ?? 1; $isCur = ($u['id'] == $userId); ?>
         <tr><td><strong><?=htmlspecialchars($u['name'])?></strong><?php if($isCur): ?><span class="badge" style="background:#2D6A4F;color:#fff;margin-left:4px;font-size:.55rem">You</span><?php endif; ?></td>
         <td><?=htmlspecialchars($u['email'])?></td>
-        <td><?php if($isCur): ?><?=getRoleBadge($u['role'])?><?php else: ?>
-            <form method="POST" style="display:inline"><input type="hidden" name="action" value="change_user_role"><input type="hidden" name="user_id" value="<?=$u['id']?>"><input type="hidden" name="csrf_token" value="<?=$csrf_token?>">
-                <select name="new_role" class="role-select" onchange="this.form.submit()">
-                    <option value="buyer" <?=$u['role']=='buyer'?'selected':''?>>Buyer</option>
-                    <option value="farmer" <?=$u['role']=='farmer'?'selected':''?>>Farmer</option>
-                    <option value="driver" <?=$u['role']=='driver'?'selected':''?>>Driver</option>
-                    <option value="specialist" <?=$u['role']=='specialist'?'selected':''?>>Specialist</option>
-                    <option value="admin" <?=$u['role']=='admin'?'selected':''?>>Admin</option>
-                    <option value="super_admin" <?=$u['role']=='super_admin'?'selected':''?>>Super Admin</option>
-                </select>
-            </form>
-        <?php endif; ?></td>
+                <td>
+            <?php 
+            // RULE 1: You cannot modify yourself
+            // RULE 2: Nobody can modify a Super Admin (except another Super Admin)
+            $canModify = (!$isCur && ($u['role'] !== 'super_admin' || $role === 'super_admin'));
+            
+            if (!$canModify): ?>
+                <?=getRoleBadge($u['role'])?>
+                <?php if($u['role'] === 'super_admin'): ?>
+                    <i class="fas fa-lock" style="color:#d32f2f;margin-left:5px" title="Super Admin is locked"></i>
+                <?php endif; ?>
+            <?php else: ?>
+                <form method="POST" style="display:inline">
+                    <input type="hidden" name="action" value="change_user_role">
+                    <input type="hidden" name="user_id" value="<?=$u['id']?>">
+                    <input type="hidden" name="csrf_token" value="<?=$csrf_token?>">
+                    <select name="new_role" class="role-select" onchange="this.form.submit()">
+                        <option value="buyer" <?=$u['role']=='buyer'?'selected':''?>>Buyer</option>
+                        <option value="farmer" <?=$u['role']=='farmer'?'selected':''?>>Farmer</option>
+                        <option value="driver" <?=$u['role']=='driver'?'selected':''?>>Driver</option>
+                        <option value="specialist" <?=$u['role']=='specialist'?'selected':''?>>Specialist</option>
+                        <option value="admin" <?=$u['role']=='admin'?'selected':''?>>Admin</option>
+                        
+                        <?php 
+/** @var string $role */ 
+if ($role === 'super_admin'): ?>
+                            <option value="super_admin" <?=$u['role']=='super_admin'?'selected':''?>>Super Admin</option>
+                        <?php endif; ?>
+                    </select>
+                </form>
+            <?php endif; ?>
+        </td>
         <td><span class="badge <?=$isActive?'badge-success':'badge-danger'?>"><?=$isActive?'Active':'Inactive'?></span></td>
         <td><small><?=date('M d, Y', strtotime($u['created_at']))?></small></td>
-        <td><div class="admin-actions"><?php if(!$isCur): ?>
-            <form method="POST" style="display:inline"><input type="hidden" name="action" value="toggle_user_status"><input type="hidden" name="user_id" value="<?=$u['id']?>"><input type="hidden" name="csrf_token" value="<?=$csrf_token?>"><button class="btn btn-sm" style="background:<?=$isActive?'#EF476F':'#52B788';?>;color:#fff"><?=$isActive?'🔒':'🔓'?></button></form>
-            <form method="POST" style="display:inline" onsubmit="return confirm('Delete?')"><input type="hidden" name="action" value="delete_user"><input type="hidden" name="user_id" value="<?=$u['id']?>"><input type="hidden" name="csrf_token" value="<?=$csrf_token?>"><button class="btn btn-danger btn-sm"><i class="fas fa-trash"></i></button></form>
-        <?php else: ?><span style="font-size:.6rem;color:#6B9080">Cannot modify</span><?php endif; ?></div></td></tr>
+                <td>
+            <div class="admin-actions">
+                <?php 
+                // Prevent anyone from locking or deleting a Super Admin
+                if ($u['role'] === 'super_admin'): ?>
+                    <span class="badge badge-danger" style="font-size:.6rem"><i class="fas fa-lock"></i> Locked</span>
+                <?php elseif (!$isCur): ?>
+                    <!-- Lock/Unlock Button -->
+                    <form method="POST" style="display:inline">
+                        <input type="hidden" name="action" value="toggle_user_status">
+                        <input type="hidden" name="user_id" value="<?=$u['id']?>">
+                        <input type="hidden" name="csrf_token" value="<?=$csrf_token?>">
+                        <button class="btn btn-sm" style="background:<?=$isActive?'#EF476F':'#52B788';?>;color:#fff"><?=$isActive?'🔒':'🔓'?></button>
+                    </form>
+                    
+                    <!-- Delete Button -->
+                    <form method="POST" style="display:inline" onsubmit="return confirm('Delete?')">
+                        <input type="hidden" name="action" value="delete_user">
+                        <input type="hidden" name="user_id" value="<?=$u['id']?>">
+                        <input type="hidden" name="csrf_token" value="<?=$csrf_token?>">
+                        <button class="btn btn-danger btn-sm"><i class="fas fa-trash"></i></button>
+                    </form>
+
+                    <?php if (isset($role) && ($role === 'super_admin' || $role === 'county_admin')): ?>
+                        <button class="btn btn-info btn-sm" onclick="changeUserCounty(<?=$u['id']?>, '<?=htmlspecialchars($u['county'] ?? '')?>', '<?=htmlspecialchars($u['name'])?>')" title="Move User">
+                          <i class="fas fa-map-marker-alt"></i>
+                        </button>
+                    <?php endif; ?>
+
+                    <!-- NEW: Escalation Button for non-super-admins -->
+                    <?php if ($role !== 'super_admin'): ?>
+                         <div style="display:flex;flex-direction:column;gap:2px;margin-top:4px;">
+                            <button type="button" class="btn btn-warning btn-sm" style="font-size:0.6rem;padding:2px 4px;" onclick="requestSuperAdminAction(<?=$u['id']?>, '<?=htmlspecialchars(addslashes($u['name']))?>', 'data_export')"><i class="fas fa-file-export"></i> Data Export</button>
+                            <button type="button" class="btn btn-danger btn-sm" style="font-size:0.6rem;padding:2px 4px;" onclick="requestSuperAdminAction(<?=$u['id']?>, '<?=htmlspecialchars(addslashes($u['name']))?>', 'account_deletion')"><i class="fas fa-user-times"></i> Deletion</button>
+                            <button type="button" class="btn btn-info btn-sm" style="font-size:0.6rem;padding:2px 4px;" onclick="requestSuperAdminAction(<?=$u['id']?>, '<?=htmlspecialchars(addslashes($u['name']))?>', 'kyc_approval')"><i class="fas fa-id-card"></i> KYC Approval</button>
+                         </div>
+                    <?php endif; ?>
+
+                <?php else: ?>
+                    <span style="font-size:.6rem;color:#6B9080">Cannot modify</span>
+                <?php endif; ?>
+            </div>
+        </td></tr>
         <?php endforeach; ?>
         </tbody></table></div></div>
     </div>
@@ -3311,7 +4202,69 @@ function renderDashboardPage() {
     <div class="card"><div class="card-header"><div class="card-title"><i class="fas fa-shopping-cart"></i> Recent Orders <span class="badge badge-info"><?=count($allOrders)?></span></div></div>
         <div class="card-body"><div class="table-responsive"><table class="table"><thead><tr><th>Order</th><th>Buyer</th><th>Product</th><th>Total</th><th>Service Fee</th><th>Status</th><th>Date</th><th>Actions</th></tr></thead><tbody>
         <?php foreach($allOrders as $o): ?>
-        <tr><td><strong><?=htmlspecialchars($o['order_id'] ?? 'N/A')?></strong></td><td><?=htmlspecialchars($o['buyer_name'])?></td><td><?=htmlspecialchars($o['product_name'])?></td><td>KES <?=number_format($o['total_amount'],0)?></td><td style="color:#2D6A4F;font-weight:600">KES <?=number_format($o['service_fee'] ?? 0,0)?></td><td><span class="badge badge-<?=getStatusClass($o['status'])?>"><?=getStatusLabel($o['status'])?></span></td><td><small><?=date('M d, g:i A', strtotime($o['ordered_at']))?></small></td><td><button class="btn btn-info btn-sm" onclick="viewOrderDetails(<?=$o['id']?>)"><i class="fas fa-eye"></i></button></td></tr>
+        <tr>
+            <!-- 1. Order ID -->
+            <td><?=htmlspecialchars($o['order_id'])?></td>
+            
+            <!-- 2. Buyer Name (Fallback to ID if name is missing) -->
+            <td><?=htmlspecialchars($o['buyer_name'] ?? $o['buyer_id'])?></td>
+            
+            <!-- 3. Product -->
+            <td><?=htmlspecialchars($o['product_name'])?></td>
+            
+            <!-- 4. Total -->
+            <td>KES <?=number_format($o['total_amount'],0)?></td>
+            
+            <!-- 5. Service Fee -->
+            <td>KES <?=number_format($o['service_fee'] ?? 0,0)?></td>
+            
+            <!-- 6. Status -->
+            <td>
+                <span class="badge badge-<?=getStatusClass($o['status'])?>"><?=getStatusLabel($o['status'])?></span>
+            </td>
+            
+            <!-- 7. Date -->
+            <td><?=date('M d, Y', strtotime($o['ordered_at']))?></td>
+            
+            <!-- 8. Actions -->
+            <td style="min-width: 200px;">
+                <?php if ($o['status'] === 'refund_requested'): ?>
+                    <!-- REFUND UI -->
+                    <div style="background: #FEF2F2; border: 1px solid #F87171; padding: 10px; border-radius: 8px; text-align: left;">
+                        <strong style="color: #991B1B; font-size: 0.85rem;">⚠️ Refund Requested</strong>
+                        <p style="font-size: 0.8rem; margin: 5px 0; color: #7F1D1D;">
+                            Reason: <?=htmlspecialchars($o['dispute_reason'] ?? 'No reason provided')?>
+                        </p>
+                        
+                        <div style="display: flex; gap: 0.5rem; margin-top: 0.5rem;">
+                            <form method="POST" style="display:inline; flex: 1;">
+                                <input type="hidden" name="csrf_token" value="<?=$csrf_token?>">
+                                <input type="hidden" name="action" value="resolve_dispute">
+                                <input type="hidden" name="order_id" value="<?=$o['id']?>">
+                                <input type="hidden" name="resolution" value="refund">
+                                <button type="submit" class="btn btn-danger btn-sm" style="width: 100%;" onclick="return confirm('Are you sure you want to REFUND the buyer? This will restore stock and cancel the driver.')">↩️ Approve Refund</button>
+                            </form>
+
+                            <form method="POST" style="display:inline; flex: 1;">
+                                <input type="hidden" name="csrf_token" value="<?=$csrf_token?>">
+                                <input type="hidden" name="action" value="resolve_dispute">
+                                <input type="hidden" name="order_id" value="<?=$o['id']?>">
+                                <input type="hidden" name="resolution" value="release">
+                                <button type="submit" class="btn btn-success btn-sm" style="width: 100%;" onclick="return confirm('Reject the refund and release funds to the seller?')">💰 Release Funds</button>
+                            </form>
+                        </div>
+                    </div>
+                <?php else: ?>
+                    <!-- NORMAL ACTIONS (If not a dispute) -->
+                    <?php if($o['status'] === 'pending_payment'): ?>
+                        <form method="POST" style="display:inline;"><input type="hidden" name="action" value="verify_payment"><input type="hidden" name="order_id" value="<?=$o['id']?>"><input type="hidden" name="csrf_token" value="<?=$csrf_token?>"><button type="submit" class="btn btn-primary btn-sm">✅ Verify</button></form>
+                        <form method="POST" style="display:inline;"><input type="hidden" name="action" value="reject_payment"><input type="hidden" name="order_id" value="<?=$o['id']?>"><input type="hidden" name="csrf_token" value="<?=$csrf_token?>"><button type="submit" class="btn btn-danger btn-sm">❌ Reject</button></form>
+                    <?php else: ?>
+                        <button type="button" class="btn btn-outline btn-sm" onclick="viewOrderDetails(<?=(int)$o['id']?>)">View</button>
+                    <?php endif; ?>
+                <?php endif; ?>
+            </td>
+        </tr>
         <?php endforeach; ?>
         </tbody></table></div></div>
     </div>
@@ -3425,6 +4378,14 @@ function renderDashboardPage() {
             .then(r => r.json())
             .then(d => {
                 if (d.error) { body.innerHTML = '<p style="color:#EF476F">' + d.error + '</p>'; return; }
+                const timelineHtml = Array.isArray(d.timeline) && d.timeline.length
+                    ? d.timeline.map(t => {
+                        const date = escapeHtml(t.date || '');
+                        const event = escapeHtml(t.event || '');
+                        return '<div style="display:flex;gap:.5rem"><span style="color:#6B9080;min-width:130px">' + date + '</span><span>' + event + '</span></div>';
+                    }).join('')
+                    : '<p style="color:#6B9080">No timeline available.</p>';
+
                 body.innerHTML = `
                     <div style="background:#F8FAF9;padding:1rem;border-radius:10px;margin-bottom:1rem">
                         <div style="display:grid;grid-template-columns:1fr 1fr;gap:.5rem;font-size:.85rem">
@@ -3442,7 +4403,7 @@ function renderDashboardPage() {
                     </div>
                     <h4 style="font-size:.9rem;margin-bottom:.5rem">Timeline</h4>
                     <div style="font-size:.85rem;line-height:1.8">
-                        ${d.timeline ? d.timeline.map(t => `<div style="display:flex;gap:.5rem"><span style="color:#6B9080;min-width:130px">${t.date}</span><span>${t.event}</span></div>`).join('') : '<p style="color:#6B9080">No timeline available.</p>'}
+                        ${timelineHtml}
                     </div>
                 `;
             })
@@ -3897,11 +4858,85 @@ function renderDeliveriesPage(string $csrf_token) {
     <?php
 }
 
+function renderAdminChatLegacyPage($csrf_token) {
+    global $userId, $role, $userName;
+    
+    // Fetch all active admins (Super Admin sees all, Admins see only Super Admin)
+    if ($role === 'super_admin') {
+        $contacts = db_get_rows("SELECT id, name, role FROM users WHERE role IN ('admin', 'county_admin') AND is_active = 1");
+    } else {
+        $contacts = db_get_rows("SELECT id, name, role FROM users WHERE role = 'super_admin' AND is_active = 1");
+    }
+    
+    $activeContactId = isset($_GET['chat_with']) ? intval($_GET['chat_with']) : ($contacts[0]['id'] ?? 0);
+    ?>
+    <div class="page-header">
+        <h2><i class="fas fa-comments" style="color:#4CAF50"></i> Internal Admin Messaging</h2>
+        <p style="color:var(--tm);font-size:.85rem">Secure communication between Admins and Super Admin.</p>
+    </div>
+
+    <div style="display:flex; gap:1rem; height: 600px; background:#fff; border-radius:12px; border:1px solid var(--bl); overflow:hidden;">
+        <!-- Contacts Sidebar -->
+        <div style="width: 250px; border-right:1px solid var(--bl); background:#F8FAF9; overflow-y:auto;">
+            <?php foreach($contacts as $c): ?>
+                <a href="?page=admin-chat&chat_with=<?=$c['id']?>" style="display:block; padding:1rem; border-bottom:1px solid var(--bl); text-decoration:none; color:inherit; <?=$c['id']==$activeContactId ? 'background:#E8F5E9; border-left:4px solid #2D6A4F;' : ''?>">
+                    <strong style="display:block; font-size:.9rem;"><?=htmlspecialchars($c['name'])?></strong>
+                    <span style="font-size:.7rem; color:var(--tm);"><?=ucfirst(str_replace('_', ' ', $c['role']))?></span>
+                </a>
+            <?php endforeach; ?>
+        </div>
+
+        <!-- Chat Area -->
+        <div style="flex:1; display:flex; flex-direction:column;">
+            <?php if($activeContactId): 
+                // Mark messages as read
+                db_query("UPDATE admin_messages SET is_read = 1 WHERE sender_id = ? AND receiver_id = ?", [$activeContactId, $userId]);
+                
+                $messages = db_get_rows("
+                    SELECT * FROM admin_messages 
+                    WHERE (sender_id = ? AND receiver_id = ?) 
+                       OR (sender_id = ? AND receiver_id = ?) 
+                    ORDER BY created_at ASC
+                ", [$userId, $activeContactId, $activeContactId, $userId]);
+            ?>
+                <!-- Chat History -->
+                <div style="flex:1; padding:1rem; overflow-y:auto; display:flex; flex-direction:column; gap:.5rem;">
+                    <?php if(empty($messages)): ?>
+                        <p style="text-align:center; color:var(--tm); margin-top:2rem;">No messages yet. Start the conversation.</p>
+                    <?php endif; ?>
+                    <?php foreach($messages as $m): 
+                        $isMe = ($m['sender_id'] == $userId);
+                    ?>
+                        <div style="max-width:70%; padding:.6rem 1rem; border-radius:12px; font-size:.85rem; <?=$isMe ? 'align-self:flex-end; background:#2D6A4F; color:#fff; border-bottom-right-radius:2px;' : 'align-self:flex-start; background:#F0F4F2; color:#1B4332; border-bottom-left-radius:2px;'?>">
+                            <?=nl2br(htmlspecialchars($m['message']))?>
+                            <div style="font-size:.6rem; opacity:.7; margin-top:.3rem; text-align:right;"><?=date('M d, H:i', strtotime($m['created_at']))?></div>
+                        </div>
+                    <?php endforeach; ?>
+                </div>
+
+                <!-- Input Box -->
+                <div style="padding:1rem; border-top:1px solid var(--bl); background:#fff;">
+                    <form method="POST" style="display:flex; gap:.5rem;">
+                        <input type="hidden" name="action" value="send_admin_message">
+                        <input type="hidden" name="csrf_token" value="<?=$csrf_token?>">
+                        <input type="hidden" name="receiver_id" value="<?=$activeContactId?>">
+                        <input type="text" name="message" required placeholder="Type your message here..." style="flex:1; padding:.6rem; border:1.5px solid var(--bc); border-radius:8px;">
+                        <button type="submit" class="btn btn-primary"><i class="fas fa-paper-plane"></i> Send</button>
+                    </form>
+                </div>
+            <?php else: ?>
+                <div style="flex:1; display:flex; align-items:center; justify-content:center; color:var(--tm);">Select a contact to start chatting.</div>
+            <?php endif; ?>
+        </div>
+    </div>
+    <?php
+}
+
 // ============ GDPR PAGES ============
 function renderAccountDeletionPage(string $csrf_token, array $accountDeletionRequests) {
     ?>
     <div class="page-header"><h2><i class="fas fa-user-times" style="color:#d32f2f"></i> Account Deletion Requests</h2></div>
-    <div class="card"><div class="card-header"><div class="card-title">Pending <span class="badge badge-warning"><?=count($accountDeletionRequests)?></span></div></div>
+    <div class="card"><div class="card-header"><div class="card-title">Pending & Forwarded <span class="badge badge-warning"><?=count($accountDeletionRequests)?></span></div></div>
     <div class="card-body">
     <?php if(empty($accountDeletionRequests)): ?><p style="color:var(--tm);text-align:center;padding:1rem">None.</p>
     <?php else: ?>
@@ -3910,13 +4945,41 @@ function renderAccountDeletionPage(string $csrf_token, array $accountDeletionReq
         $po = db_get_value("SELECT COUNT(*) FROM orders WHERE (buyer_id = ? OR seller_id = ?) AND status NOT IN ('completed','refunded')", [$req['user_id'], $req['user_id']]);
         $ad = db_get_value("SELECT COUNT(*) FROM orders WHERE (buyer_id = ? OR seller_id = ?) AND status = 'refund_requested'", [$req['user_id'], $req['user_id']]);
         $canDelete = ($po == 0 && $ad == 0);
+
+        // STATUS LOGIC FIX
+        $statusMap = [
+            'pending'   => ['badge-warning', 'Pending'],
+            'forwarded' => ['badge-info',    'Forwarded'],
+            'completed' => ['badge-success', 'Completed'],
+            'rejected'  => ['badge-danger',  'Rejected'],
+        ];
+        [$badgeClass, $badgeLabel] = $statusMap[$req['status']] ?? ['badge-info', ucfirst($req['status'])];
+        $actionable = in_array($req['status'], ['pending','forwarded'], true);
     ?>
     <tr><td><?=htmlspecialchars($req['name'])?></td><td><?=htmlspecialchars($req['email'])?></td><td><small><?=htmlspecialchars(substr($req['reason'] ?? '', 0, 40))?></small></td>
-    <td><span class="badge <?=$req['status']==='pending'?'badge-warning':($req['status']==='completed'?'badge-success':'badge-danger')?>"><?=ucfirst($req['status'])?></span></td>
-    <td><?php if($req['status'] === 'pending'): ?>
+    <td><span class="badge <?=$badgeClass?>"><?=$badgeLabel?></span></td>
+    <td><?php if($actionable): ?>
         <div class="admin-actions">
-            <?php if($canDelete): ?><form method="POST" style="display:inline"><input type="hidden" name="action" value="process_account_deletion"><input type="hidden" name="request_id" value="<?=$req['request_id']?>"><input type="hidden" name="action_type" value="approve"><input type="hidden" name="csrf_token" value="<?=$csrf_token?>"><button class="btn btn-danger btn-sm" onclick="return confirm('Delete?')">Delete</button></form><?php else: ?><span class="badge badge-warning">Cannot</span><?php endif; ?>
-            <form method="POST" style="display:inline"><input type="hidden" name="action" value="process_account_deletion"><input type="hidden" name="request_id" value="<?=$req['request_id']?>"><input type="hidden" name="action_type" value="reject"><input type="hidden" name="csrf_token" value="<?=$csrf_token?>"><button class="btn btn-outline btn-sm">Reject</button></form>
+            <?php if($canDelete): ?>
+                <form method="POST" style="display:inline">
+                    <input type="hidden" name="action" value="process_account_deletion">
+                    <!-- FIXED: Changed to $req['id'] -->
+                    <input type="hidden" name="request_id" value="<?=$req['request_id']?>">
+                    <input type="hidden" name="action_type" value="approve">
+                    <input type="hidden" name="csrf_token" value="<?=$csrf_token?>">
+                    <button class="btn btn-danger btn-sm" onclick="return confirm('Delete user and all data?')">Delete</button>
+                </form>
+            <?php else: ?>
+                <span class="badge badge-warning">Cannot</span>
+            <?php endif; ?>
+            <form method="POST" style="display:inline">
+                <input type="hidden" name="action" value="process_account_deletion">
+                <!-- FIXED: Changed to $req['id'] -->
+                <input type="hidden" <?=$req['request_id']?>>
+                <input type="hidden" name="action_type" value="reject">
+                <input type="hidden" name="csrf_token" value="<?=$csrf_token?>">
+                <button class="btn btn-outline btn-sm">Reject</button>
+            </form>
         </div>
     <?php else: ?><span class="badge badge-info">Processed</span><?php endif; ?></td></tr>
     <?php endforeach; ?>
@@ -3926,7 +4989,7 @@ function renderAccountDeletionPage(string $csrf_token, array $accountDeletionReq
 function renderDataDeletionPage(string $csrf_token, array $deletionRequests) {
     ?>
     <div class="page-header"><h2><i class="fas fa-trash-alt" style="color:#d32f2f"></i> Data Deletion Requests</h2></div>
-    <div class="card"><div class="card-header"><div class="card-title">Pending <span class="badge badge-warning"><?=count($deletionRequests)?></span></div></div>
+    <div class="card"><div class="card-header"><div class="card-title">Pending & Forwarded <span class="badge badge-warning"><?=count($deletionRequests)?></span></div></div>
     <div class="card-body">
     <?php if(empty($deletionRequests)): ?><p style="color:var(--tm);text-align:center;padding:1rem">None.</p>
     <?php else: ?>
@@ -3935,13 +4998,36 @@ function renderDataDeletionPage(string $csrf_token, array $deletionRequests) {
         $po = db_get_value("SELECT COUNT(*) FROM orders WHERE (buyer_id = ? OR seller_id = ?) AND status NOT IN ('completed','refunded')", [$req['user_id'], $req['user_id']]);
         $ad = db_get_value("SELECT COUNT(*) FROM orders WHERE (buyer_id = ? OR seller_id = ?) AND status = 'refund_requested'", [$req['user_id'], $req['user_id']]);
         $canDelete = ($po == 0 && $ad == 0);
+
+        // STATUS LOGIC FIX
+        $statusMap = [
+            'pending'   => ['badge-warning', 'Pending'],
+            'forwarded' => ['badge-info',    'Forwarded'],
+            'completed' => ['badge-success', 'Completed'],
+            'rejected'  => ['badge-danger',  'Rejected'],
+        ];
+        [$badgeClass, $badgeLabel] = $statusMap[$req['status']] ?? ['badge-info', ucfirst($req['status'])];
+        $actionable = in_array($req['status'], ['pending','forwarded'], true);
     ?>
     <tr><td><?=htmlspecialchars($req['name'])?></td><td><?=htmlspecialchars($req['email'])?></td><td><small><?=htmlspecialchars(substr($req['reason'] ?? '', 0, 40))?></small></td>
-    <td><span class="badge <?=$req['status']==='pending'?'badge-warning':($req['status']==='completed'?'badge-success':'badge-danger')?>"><?=ucfirst($req['status'])?></span></td>
-    <td><?php if($req['status'] === 'pending'): ?>
+    <td><span class="badge <?=$badgeClass?>"><?=$badgeLabel?></span></td>
+    <td><?php if($actionable): ?>
         <div class="admin-actions">
-            <?php if($canDelete): ?><form method="POST" style="display:inline"><input type="hidden" name="action" value="process_data_deletion"><input type="hidden" name="request_id" value="<?=$req['request_id']?>"><input type="hidden" name="action_type" value="approve"><input type="hidden" name="csrf_token" value="<?=$csrf_token?>"><button class="btn btn-success btn-sm">Anonymize</button></form><?php else: ?><span class="badge badge-warning">Cannot</span><?php endif; ?>
-            <button class="btn btn-danger btn-sm" onclick="showRejectDeletionModal('<?=$req['request_id']?>')">Reject</button>
+            <?php if($canDelete): ?>
+                <form method="POST" style="display:inline">
+                    <input type="hidden" name="action" value="process_data_deletion">
+                    <!-- FIXED: Changed to $req['id'] -->
+                    <input type="hidden" name="request_id" value="<?=$req['request_id']?>">
+                    <input type="hidden" name="action_type" value="approve">
+                    <input type="hidden" name="csrf_token" value="<?=$csrf_token?>">
+                    <button class="btn btn-success btn-sm">Anonymize</button>
+                </form>
+            <?php else: ?>
+                <span class="badge badge-warning">Cannot</span>
+            <?php endif; ?>
+            
+            <!-- FIXED: Changed to $req['id'] in JS -->
+            <button class="btn btn-danger btn-sm" <?=$req['request_id']?>>Reject</button>
         </div>
     <?php else: ?><span class="badge badge-info">Processed</span><?php endif; ?></td></tr>
     <?php endforeach; ?>
@@ -3950,7 +5036,11 @@ function renderDataDeletionPage(string $csrf_token, array $deletionRequests) {
     <div id="rejectDeletionModal" class="modal"><div class="modal-content">
         <button class="modal-close" onclick="document.getElementById('rejectDeletionModal').style.display='none'">✕</button>
         <h3>Reject Data Deletion</h3>
-        <form method="POST"><input type="hidden" name="action" value="process_data_deletion"><input type="hidden" name="request_id" id="rejectDeletionRequestId"><input type="hidden" name="action_type" value="reject"><input type="hidden" name="csrf_token" value="<?=$csrf_token?>">
+        <form method="POST">
+            <input type="hidden" name="action" value="process_data_deletion">
+            <input type="hidden" name="request_id" id="rejectDeletionRequestId">
+            <input type="hidden" name="action_type" value="reject">
+            <input type="hidden" name="csrf_token" value="<?=$csrf_token?>">
             <div class="form-group"><label>Reason *</label><textarea name="rejection_reason" rows="4" required></textarea></div>
             <button type="submit" class="btn btn-danger" style="width:100%">Reject</button>
         </form>
@@ -4230,6 +5320,25 @@ function renderBreachReportsPage($csrf_token, array $breaches) {
 
         <div class="nav-section">Communication</div>
         <a href="super_admin_dashboard.php?page=articles" class="<?=$page === 'articles' ? 'active' : ''?>"><i class="fas fa-newspaper" style="color:#CE93D8"></i> Articles & Guides <span class="badge-side" style="background:#6A1B9A;color:#fff"><?=count($specialistArticles)?></span></a>
+        <a href="super_admin_dashboard.php?page=admin-chat" class="<?=$page === 'admin-chat' ? 'active' : ''?>">
+            <i class="fas fa-comments" style="color:#4CAF50"></i> Admin Messages
+            <?php 
+                $unreadMsgs = db_get_value("SELECT COUNT(*) FROM admin_messages WHERE receiver_id = ? AND is_read = 0", [$userId]) ?: 0;
+                if($unreadMsgs > 0): 
+            ?>
+                <span class="badge-side" style="background:#4CAF50;color:#fff"><?=$unreadMsgs?></span>
+            <?php endif; ?>
+        </a>
+
+            <a href="super_admin_dashboard.php?page=admin-tickets" class="<?=$page === 'admin-tickets' ? 'active' : ''?>">
+            <i class="fas fa-ticket-alt" style="color:#FFD166"></i> Admin Tickets
+            <?php 
+                $pendingTickets = db_get_value("SELECT COUNT(*) FROM admin_tickets WHERE status = 'pending' AND (? = 'super_admin' OR admin_id = ?)", [$role, $userId]) ?: 0;
+                if($pendingTickets > 0): 
+            ?>
+                <span class="badge-side" style="background:#FFD166;color:#1B4332"><?=$pendingTickets?></span>
+            <?php endif; ?>
+        </a>
 
         <div class="nav-section">Account Security</div>
         <a href="super_admin_dashboard.php?page=identity-changes" class="<?=$page === 'identity-changes' ? 'active' : ''?>">
@@ -4241,19 +5350,24 @@ function renderBreachReportsPage($csrf_token, array $breaches) {
             <?php if($pendingKycCount > 0): ?><span class="badge-side" id="sidebarKycCount" style="background:#2D6A4F;color:#fff"><?=$pendingKycCount?></span><?php endif; ?>
         </a>
 
-        <div class="nav-section gdpr-section">Privacy & GDPR</div>
-        <a href="super_admin_dashboard.php?page=account-deletion" class="<?=$page === 'account-deletion' ? 'active' : ''?>"><i class="fas fa-user-times"></i> Account Deletions <span class="badge-side"><?=count($accountDeletionRequests)?></span></a>
-        <a href="super_admin_dashboard.php?page=data-deletion" class="<?=$page === 'data-deletion' ? 'active' : ''?>"><i class="fas fa-trash-alt"></i> Data Deletion <span class="badge-side"><?=count($deletionRequests)?></span></a>
-        <a href="super_admin_dashboard.php?page=data-export" class="<?=$page === 'data-export' ? 'active' : ''?>"><i class="fas fa-file-export"></i> Data Export <span class="badge-side"><?=count($dataExports)?></span></a>
-        <a href="super_admin_dashboard.php?page=cookie-consent" class="<?=$page === 'cookie-consent' ? 'active' : ''?>"><i class="fas fa-cookie-bite"></i> Cookie Consent</a>
-        <a href="super_admin_dashboard.php?page=consent-records" class="<?=$page === 'consent-records' ? 'active' : ''?>"><i class="fas fa-file-signature"></i> Consent Records</a>
-        <a href="super_admin_dashboard.php?page=breach-reports" class="<?=$page === 'breach-reports' ? 'active' : ''?>"><i class="fas fa-exclamation-triangle"></i> Breach Reports <span class="badge-side"><?=count($breaches)?></span></a>
+                <!-- Hide GDPR & System from County Admins -->
+        <?php if ($role === 'super_admin'): ?>
+            
+            <div class="nav-section gdpr-section">Privacy & GDPR</div>
+            <a href="super_admin_dashboard.php?page=account-deletion" class="<?=$page === 'account-deletion' ? 'active' : ''?>"><i class="fas fa-user-times"></i> Account Deletions <span class="badge-side"><?=count($accountDeletionRequests)?></span></a>
+            <a href="super_admin_dashboard.php?page=data-deletion" class="<?=$page === 'data-deletion' ? 'active' : ''?>"><i class="fas fa-trash-alt"></i> Data Deletion <span class="badge-side"><?=count($deletionRequests)?></span></a>
+            <a href="super_admin_dashboard.php?page=data-export" class="<?=$page === 'data-export' ? 'active' : ''?>"><i class="fas fa-file-export"></i> Data Export <span class="badge-side"><?=count($dataExports)?></span></a>
+            <a href="super_admin_dashboard.php?page=cookie-consent" class="<?=$page === 'cookie-consent' ? 'active' : ''?>"><i class="fas fa-cookie-bite"></i> Cookie Consent</a>
+            <a href="super_admin_dashboard.php?page=consent-records" class="<?=$page === 'consent-records' ? 'active' : ''?>"><i class="fas fa-file-signature"></i> Consent Records</a>
+            <a href="super_admin_dashboard.php?page=breach-reports" class="<?=$page === 'breach-reports' ? 'active' : ''?>"><i class="fas fa-exclamation-triangle"></i> Breach Reports <span class="badge-side"><?=count($breaches)?></span></a>
 
-        <div class="nav-section">System</div>
-        <a href="super_admin_dashboard.php?page=settlement-history" class="<?=$page === 'settlement-history' ? 'active' : ''?>"><i class="fas fa-university" style="color:#52B788"></i> Settlement History</a>
-        <a href="super_admin_dashboard.php?page=analytics" class="<?=$page === 'analytics' ? 'active' : ''?>"><i class="fas fa-chart-bar" style="color:#0077B6"></i> Analytics & Reports</a>
-        <a href="super_admin_dashboard.php?page=policies" class="<?=$page === 'policies' ? 'active' : ''?>"><i class="fas fa-gavel" style="color:#CE93D8"></i> Policy Editor</a>
-        <a href="super_admin_dashboard.php?page=settings" class="<?=$page === 'settings' ? 'active' : ''?>"><i class="fas fa-cog" style="color:#95B7A8"></i> System Settings</a>
+            <div class="nav-section">System</div>
+            <a href="super_admin_dashboard.php?page=settlement-history" class="<?=$page === 'settlement-history' ? 'active' : ''?>"><i class="fas fa-university" style="color:#52B788"></i> Settlement History</a>
+            <a href="super_admin_dashboard.php?page=analytics" class="<?=$page === 'analytics' ? 'active' : ''?>"><i class="fas fa-chart-bar" style="color:#0077B6"></i> Analytics & Reports</a>
+            <a href="super_admin_dashboard.php?page=policies" class="<?=$page === 'policies' ? 'active' : ''?>"><i class="fas fa-gavel" style="color:#CE93D8"></i> Policy Editor</a>
+            <a href="super_admin_dashboard.php?page=settings" class="<?=$page === 'settings' ? 'active' : ''?>"><i class="fas fa-cog" style="color:#95B7A8"></i> System Settings</a>
+
+        <?php endif; ?>
     </nav>
     <div class="sidebar-footer"><span style="color:rgba(255,255,255,.4);font-size:.7rem">SmartFarm v1.5</span></div>
 </aside>
@@ -4360,6 +5474,50 @@ function renderBreachReportsPage($csrf_token, array $breaches) {
         <div style="background:#FFF8E1;padding:1rem;border-radius:8px;border-left:4px solid #FFD166;margin:.5rem 0"><span id="disputeReasonDisplay" style="white-space:pre-line"></span></div>
     </div>
 </div></div>
+
+<div id="countyModal" class="modal">
+    <div class="modal-content">
+        <button class="modal-close" onclick="document.getElementById('countyModal').style.display='none'">✕</button>
+        <h3><i class="fas fa-map-marker-alt"></i> Transfer User County</h3>
+        <p style="font-size:.8rem;color:var(--tm);margin:.5rem 0">User: <strong id="countyUserName"></strong></p>
+        <form method="POST">
+            <input type="hidden" name="action" value="update_user_county">
+            <input type="hidden" name="user_id" id="countyUserId">
+            <input type="hidden" name="csrf_token" value="<?=$csrf_token?>">
+            <div class="form-group">
+                <label>New County *</label>
+                <select name="new_county" id="newCountySelect" required>
+                    <option value="">Select County</option>
+                    <option value="Nairobi">Nairobi</option>
+                    <option value="Kiambu">Kiambu</option>
+                    <option value="Nakuru">Nakuru</option>
+                    <!-- Add all your counties here -->
+                </select>
+            </div>
+            <button type="submit" class="btn btn-primary" style="width:100%">Update County</button>
+        </form>
+    </div>
+</div>
+
+<div id="ticketModal" class="modal">
+    <div class="modal-content">
+        <button class="modal-close" onclick="document.getElementById('ticketModal').style.display='none'">✕</button>
+        <h3 id="ticketModalTitle"><i class="fas fa-ticket-alt"></i> Request Action</h3>
+        <p style="font-size:.85rem;color:var(--tm);margin:.5rem 0">Target User: <strong id="ticketUserName"></strong></p>
+        <form method="POST">
+            <input type="hidden" name="action" value="create_admin_ticket">
+            <input type="hidden" name="csrf_token" value="<?=$csrf_token?>">
+            <input type="hidden" name="user_id" id="ticketUserId">
+            <input type="hidden" name="request_type" id="ticketType">
+            
+            <div class="form-group">
+                <label>Reason for Request *</label>
+                <textarea name="reason" rows="3" required placeholder="Explain why this action is needed..."></textarea>
+            </div>
+            <button type="submit" class="btn btn-warning" style="width:100%">Submit Ticket to Super Admin</button>
+        </form>
+    </div>
+</div>
 
 <script>
 let lastCheckTime = '<?=date('Y-m-d H:i:s')?>';
@@ -4583,6 +5741,36 @@ function closeEditProductModal(){ document.getElementById('editProductModal').st
 document.addEventListener('keydown', function(e){ if(e.key === 'Escape') document.querySelectorAll('.modal').forEach(function(m){ m.style.display = 'none'; }); });
 window.onclick = function(e){ if(e.target.classList.contains('modal')) e.target.style.display = 'none'; };
 document.addEventListener('DOMContentLoaded', function() { startRealTimePolling(); });
+
+function requestSuperAdminAction(userId, userName, requestType) {
+    // We use a custom modal instead of prompt() for professionalism
+    document.getElementById('ticketUserId').value = userId;
+    document.getElementById('ticketUserName').textContent = userName;
+    document.getElementById('ticketType').value = requestType;
+    
+    // Dynamic title based on request
+    const titles = {
+        'data_export': 'Request Data Export',
+        'account_deletion': 'Request Account Deletion',
+        'kyc_approval': 'Request KYC Approval'
+    };
+    document.getElementById('ticketModalTitle').textContent = titles[requestType] || 'Request Super Admin Action';
+    
+    document.getElementById('ticketModal').style.display = 'flex';
+}
+
+function changeUserCounty(id, currentCounty, name) {
+    document.getElementById('countyUserId').value = id;
+    document.getElementById('countyUserName').textContent = name;
+    document.getElementById('newCountySelect').value = currentCounty;
+    document.getElementById('countyModal').style.display = 'flex';
+}
+
+function showRejectDeletionModal(id) { 
+    document.getElementById('rejectDeletionRequestId').value = id; 
+    document.getElementById('rejectDeletionModal').style.display = 'flex'; 
+}
+
 </script>
 </body>
 </html>

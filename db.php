@@ -180,6 +180,24 @@ function columnExists($tableName, $columnName) {
     }
 }
 
+function validateSessionToken() {
+    // If not logged in, nothing to check
+    if (!isset($_SESSION['user_id']) || !isset($_SESSION['session_token'])) {
+        return true; 
+    }
+
+    // Fetch the current token from the database
+    $user = db_get_row("SELECT session_token FROM users WHERE id = ?", [$_SESSION['user_id']]);
+
+    // If the token in the DB doesn't match the token in the session, force logout
+    if (!$user || $user['session_token'] !== $_SESSION['session_token']) {
+        $_SESSION = [];
+        session_destroy();
+        header('Location: index.php?page=login&msg=' . urlencode('Your session has expired because your password was changed. Please log in again.'));
+        exit;
+    }
+}
+
 // ============ ENSURE REQUIRED TABLES AND COLUMNS ============
 function ensureDatabaseStructure() {
     try {

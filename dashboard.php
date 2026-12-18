@@ -38,25 +38,37 @@ if (isset($_SESSION['last_activity']) && (time() - $_SESSION['last_activity'] > 
 }
 $_SESSION['last_activity'] = time();
 
-if (isset($_SESSION['user']['id'], $_SESSION['user_id'])
-    && (int)$_SESSION['user']['id'] !== (int)$_SESSION['user_id']) {
-    $_SESSION = [];
-    session_regenerate_id(true);
-    header('Location: login.php?msg=' . urlencode('Session conflict detected. Please login again.'));
-    exit;
-}
+if (isset($_SESSION['user']['id'])) {
+    $userId = (int)$_SESSION['user']['id'];
+    
+    // We add is_active = 1 to the query to ensure they aren't deleted/banned
+    $dbUser = db_get_row("SELECT id, name, role, location, phone, email, is_active FROM users WHERE id = ? AND is_active = 1", [$userId]);
 
-if (!isset($_SESSION['user']) && isset($_SESSION['user_id'])) {
-    $legacyId  = (int)$_SESSION['user_id'];
-    $legacyRow = db_get_row("SELECT id, name, role, location, phone, email FROM users WHERE id = ? AND is_active = 1", [$legacyId]);
-    if ($legacyRow) {
-        $_SESSION['user'] = $legacyRow;
-    } else {
-        $_SESSION = [];
-        session_regenerate_id(true);
-        header('Location: login.php?msg=' . urlencode('Please login again.'));
+    if (!$dbUser) {
+        // The user was deleted or deactivated! Destroy their session immediately.
+        $_SESSION = []; 
+        session_destroy();
+        header('Location: login.php?msg=' . urlencode('Your account has been deleted or deactivated.'));
         exit;
     }
+    
+    // Update their session with fresh data from the DB
+    $_SESSION['user'] = [
+        'id' => (int)$dbUser['id'],
+        'name' => $dbUser['name'],
+        'role' => $dbUser['role'],
+        'location' => $dbUser['location'] ?? 'Nairobi',
+        'phone' => $dbUser['phone'] ?? '',
+        'email' => $dbUser['email'] ?? ''
+    ];
+    
+    $userId = (int)$dbUser['id'];
+    $role = $dbUser['role'];
+    $userName = $dbUser['name'];
+    $userLocation = $dbUser['location'] ?? 'Nairobi';
+    $userPhone = $dbUser['phone'] ?? '';
+    $userEmail = $dbUser['email'] ?? '';
+    $isLoggedIn = true;
 }
 
 if (isset($_SESSION['user']['id'], $_SESSION['user_id']) && (int)$_SESSION['user']['id'] === (int)$_SESSION['user_id']) {
@@ -115,9 +127,19 @@ $isLoggedIn = false; $currentUser = null; $role = 'guest'; $userId = null; $user
 
 if (isset($_SESSION['user']['id'])) {
     $userId = (int)$_SESSION['user']['id'];
+    
+    // CRITICAL FIX: Ensure the user actually exists in the database!
     $dbUser = db_get_row("SELECT id, name, role, location, phone, email, is_active, complaint_count, deactivated_until, permanent_ban, verification_status FROM users WHERE id = ?", [$userId]);
 
-    if ($dbUser && (int)$dbUser['is_active'] === 1) {
+    if (!$dbUser) {
+        // The user was deleted from the database. Destroy the session and kick them out!
+        $_SESSION = []; 
+        session_destroy();
+        header('Location: login.php?msg=' . urlencode('Your account has been permanently deleted.'));
+        exit;
+    }
+
+    if ((int)$dbUser['is_active'] === 1) {
         $_SESSION['user'] = ['id'=>(int)$dbUser['id'],'name'=>$dbUser['name'],'role'=>$dbUser['role'],'location'=>$dbUser['location'] ?? 'Nairobi','phone'=>$dbUser['phone'] ?? '','email'=>$dbUser['email'] ?? ''];
         $currentUser = $dbUser; $role = $dbUser['role']; $userName = $dbUser['name']; $userLocation = $dbUser['location'] ?? 'Nairobi'; $userPhone = $dbUser['phone'] ?? ''; $userEmail = $dbUser['email'] ?? ''; $isLoggedIn = true;
     } elseif ($dbUser && (int)$dbUser['permanent_ban'] === 0 && !empty($dbUser['deactivated_until']) && strtotime($dbUser['deactivated_until']) <= time()) {
@@ -597,22 +619,59 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             exit;
         }
 
-        // ---- Account actions ----
+                    // ---- Account actions ----
         if ($action === 'request_account_deletion' && $isLoggedIn) {
             $reason = trim($_POST['reason'] ?? 'No reason provided.');
-            $admins = db_get_rows("SELECT id FROM users WHERE role IN ('admin', 'super_admin')") ?: [];
-            foreach ($admins as $admin) notifyUser($admin['id'], 'account_deletion_request', '⚠️ Account Deletion Request', "User {$userName} (ID: {$userId}) requested deletion.\nReason: {$reason}");
-            logAudit($userId, 'account_deletion_requested', 'user', $userId, "Reason: {$reason}");
-            $success = "✅ Deletion request submitted.";
+            
+            // 1. Save the request to the database
+            $requestId = 'ADEL-' . date('Ymd') . strtoupper(bin2hex(random_bytes(3)));
+            try {
+                db_insert('account_deletion_requests', [
+                    'request_id' => $requestId,
+                    'user_id' => $userId,
+                    'reason' => $reason,
+                    'status' => 'pending',
+                    'requested_at' => date('Y-m-d H:i:s')
+                ]);
+                $success = "✅ Account deletion request submitted to admin.";
+            } catch (Exception $e) {
+                $error = "❌ Database Error: " . $e->getMessage();
+            }
+
+            // 2. Notify Admins (Only if successful)
+            if (!$error) {
+                $admins = db_get_rows("SELECT id FROM users WHERE role IN ('admin', 'super_admin')") ?: [];
+                foreach ($admins as $admin) notifyUser($admin['id'], 'account_deletion_request', '⚠️ Account Deletion Request', "User {$userName} (ID: {$userId}) requested deletion.\nReason: {$reason}");
+                logAudit($userId, 'account_deletion_requested', 'user', $userId, "Reason: {$reason}");
+            }
         }
-        if ($action === 'request_data_removal' && $isLoggedIn) {
+
+                if ($action === 'request_data_removal' && $isLoggedIn) {
             $reason = trim($_POST['reason'] ?? 'No reason provided.');
-            $dataType = $_POST['data_type'] ?? 'all';
-            $admins = db_get_rows("SELECT id FROM users WHERE role IN ('admin', 'super_admin')") ?: [];
-            foreach ($admins as $admin) notifyUser($admin['id'], 'data_removal_request', '🗑️ Data Removal Request', "User {$userName} requested removal.\nType: {$dataType}\nReason: {$reason}");
-            $success = "✅ Data removal request submitted.";
-        }
-        if ($action === 'report_dispute' && $isLoggedIn) {
+            $dataType = $_POST['data_type'] ?? 'all'; // We still grab this, but we won't save it if the column doesn't exist
+            
+            // 1. Save the request to the database (Removed data_type)
+            $requestId = 'DDEL-' . date('Ymd') . strtoupper(bin2hex(random_bytes(3)));
+            try {
+                db_insert('data_deletion_requests', [
+                    'request_id' => $requestId,
+                    'user_id' => $userId,
+                    'reason' => $reason . " (Requested Type: " . $dataType . ")", // Append type to reason just in case
+                    'status' => 'pending',
+                    'requested_at' => date('Y-m-d H:i:s')
+                ]);
+                $success = "✅ Data removal request submitted to admin.";
+            } catch (Exception $e) {
+                $error = "❌ Database Error: " . $e->getMessage();
+            }
+
+            // 2. Notify Admins (Only if successful)
+            if (!$error) {
+                $admins = db_get_rows("SELECT id FROM users WHERE role IN ('admin', 'super_admin')") ?: [];
+                foreach ($admins as $admin) notifyUser($admin['id'], 'data_removal_request', '🗑️ Data Removal Request', "User {$userName} requested removal.\nReason: {$reason}");
+                logAudit($userId, 'data_removal_requested', 'user', $userId, "Reason: {$reason}");
+            }
+        }        if ($action === 'report_dispute' && $isLoggedIn) {
             $orderId = trim($_POST['order_id']);
             $disputeReason = trim($_POST['dispute_reason'] ?? 'No reason provided.');
             $order = db_get_row("SELECT * FROM orders WHERE order_id = ? AND (buyer_id = ? OR seller_id = ?)", [$orderId, $userId, $userId]);
@@ -703,6 +762,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ];
 
                 $stk = mpesa_stk_push($phone, $tot, $oid, 'Order ' . $oid);
+                $isAjax = ($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '') === 'XMLHttpRequest';
 
                 if ($stk['ok']) {
                     db_insert('pending_payments', [
@@ -712,8 +772,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         'order_data'          => json_encode($orderData),
                         'created_at'          => date('Y-m-d H:i:s')
                     ]);
+
+                    if ($isAjax) {
+                        header('Content-Type: application/json');
+                        echo json_encode([
+                            'ok'                  => true,
+                            'checkout_request_id' => $stk['checkout_request_id'],
+                            'order_id'            => $oid,
+                            'total_amount'        => $tot,
+                            'phone'               => $phone,
+                        ]);
+                        exit;
+                    }
+
                     $success = "📱 STK prompt sent to {$phone}. Enter your M-Pesa PIN to pay KES " . number_format($tot,0) . ".\nOrder #{$oid} — do not close this page.";
                 } else {
+                    if ($isAjax) {
+                        header('Content-Type: application/json');
+                        echo json_encode([
+                            'ok'    => false,
+                            'error' => $stk['error'] ?? 'M-Pesa prompt failed.',
+                        ]);
+                        exit;
+                    }
                     $error = "❌ M-Pesa prompt failed: " . htmlspecialchars($stk['error'] ?? 'unknown') . ". Try again.";
                 }
             }
@@ -951,6 +1032,8 @@ if ($action === 'initiate_card_payment' && $isLoggedIn) {
                         $i++;
                     }
                     $stk = mpesa_stk_push($phone, $tot, $masterOid, 'Cart ' . $masterOid . ' (' . count($cart) . ' items)');
+                    $isAjax = ($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '') === 'XMLHttpRequest';
+
                     if ($stk['ok']) {
                         db_insert('pending_payments', [
                             'checkout_request_id' => $stk['checkout_request_id'],
@@ -959,8 +1042,31 @@ if ($action === 'initiate_card_payment' && $isLoggedIn) {
                             'order_data'          => json_encode(['cart_group' => $cartGroup, 'items' => $orderDataList]),
                             'created_at'          => date('Y-m-d H:i:s')
                         ]);
+
+                        if ($isAjax) {
+                            header('Content-Type: application/json');
+                            echo json_encode([
+                                'ok'                  => true,
+                                'checkout_request_id' => $stk['checkout_request_id'],
+                                'order_id'            => $masterOid,
+                                'cart_group'          => $cartGroup,
+                                'total_amount'        => $tot,
+                                'phone'               => $phone,
+                                'item_count'          => count($cart),
+                            ]);
+                            exit;
+                        }
+
                         $success = "📱 STK prompt sent to {$phone} for KES " . number_format($tot, 0) . " (" . count($cart) . " items).\nEnter your M-Pesa PIN — do not close this page.";
                     } else {
+                        if ($isAjax) {
+                            header('Content-Type: application/json');
+                            echo json_encode([
+                                'ok'    => false,
+                                'error' => $stk['error'] ?? 'M-Pesa prompt failed.',
+                            ]);
+                            exit;
+                        }
                         $error = "❌ M-Pesa prompt failed: " . htmlspecialchars($stk['error'] ?? 'unknown');
                     }
                 }
@@ -1128,6 +1234,103 @@ if ($action === 'initiate_card_payment' && $isLoggedIn) {
             }
         }
 
+        // ---- Buyer releases escrow funds to seller (BUYER ONLY) ----
+if ($action === 'release_funds' && $isLoggedIn) {
+    $orderId = (int)($_POST['order_id'] ?? 0);
+    $order = db_get_row("SELECT * FROM orders WHERE id = ?", [$orderId]);
+
+    if (!$order) {
+        $error = "❌ Order not found.";
+    } elseif ((int)$order['buyer_id'] !== (int)$userId) {
+        $error = "❌ Only the buyer can release funds for this order.";
+        logAudit($userId, 'release_funds_denied', 'order', $order['order_id'], "Non-buyer tried: role={$role}");
+    } elseif (!empty($order['funds_released'])) {
+        $error = "❌ Funds have already been released for this order.";
+    } elseif (empty($order['payment_verified']) || (int)$order['payment_verified'] !== 1) {
+        $error = "❌ Payment has not been verified yet.";
+    } elseif (!in_array($order['status'], ['confirmed', 'dispatched'], true)) {
+        $error = "❌ You can only release funds after the goods have been confirmed delivered.";
+    } else {
+        // 1. Generate a 6-character Release Code for the driver
+        $releaseCode = strtoupper(substr(md5(uniqid('rel', true)), 0, 6));
+
+        // 2. Release funds and save the code
+        db_update('orders', [
+            'funds_released'    => 1,
+            'funds_released_at' => date('Y-m-d H:i:s'),
+            'status'            => 'completed',
+            'completed_at'      => date('Y-m-d H:i:s'),
+            'release_code'      => $releaseCode // Make sure this column exists in your DB
+        ], 'id = ? AND funds_released = 0', [$order['id']]);
+
+        // 2b. Recalculate trust scores — this is a genuine completion
+        require_once 'trust_engine.php';
+        calculateUserTrustScore((int)$order['buyer_id']);
+        calculateUserTrustScore((int)$order['seller_id']);
+
+        // 3. Credit the seller's wallet
+        try {
+            $sellerId = (int)$order['seller_id'];
+            $amount   = (float)$order['subtotal'];
+            db_query(
+                "INSERT INTO seller_payouts (seller_id, order_id, amount, status, created_at)
+                 VALUES (?, ?, ?, 'pending', NOW())
+                 ON DUPLICATE KEY UPDATE amount = VALUES(amount)",
+                [$sellerId, (int)$order['id'], $amount]
+            );
+        } catch (Exception $e) {
+            error_log("seller_payouts insert failed: " . $e->getMessage());
+        }
+
+        notifyUser((int)$order['seller_id'], 'funds_released', '💰 Funds released', "Order #{$order['order_id']}: buyer released KES " . number_format((float)$order['subtotal'], 0) . " to your wallet.");
+        notifyUser((int)$order['buyer_id'], 'funds_released', '✅ Escrow released', "You released funds for Order #{$order['order_id']}.\n\nGive this Release Code to the driver to generate your receipt: <strong>{$releaseCode}</strong>");
+        
+        // Notify the driver if one is assigned
+        $da = db_get_row("SELECT d.user_id FROM delivery_assignments da JOIN drivers d ON da.driver_id = d.id WHERE da.order_id = ? AND da.status IN ('picked_up','en_route_delivery','delivered') ORDER BY da.id DESC LIMIT 1", [$order['id']]);
+        if ($da) {
+            notifyUser((int)$da['user_id'], 'release_code_ready', '🔑 Release Code Ready', "Buyer released funds for Order #{$order['order_id']}. Ask buyer for the Release Code to generate the GRN.");
+        }
+
+        logAudit((int)$userId, 'funds_released', 'order', $order['order_id'], "Released KES {$order['subtotal']} to seller #{$order['seller_id']}. Code: {$releaseCode}");
+        $success = "💰 Funds released! Give this Release Code to the driver: <strong>{$releaseCode}</strong>";
+    }
+}
+
+if ($action === 'request_refund' && $isLoggedIn) {
+    $orderId = (int)($_POST['order_id'] ?? 0);
+    $reason = trim($_POST['dispute_reason'] ?? 'No reason provided');
+    
+    $order = db_get_row("SELECT * FROM orders WHERE id = ?", [$orderId]);
+
+    if (!$order) {
+        $error = "❌ Order not found.";
+    } elseif ((int)$order['buyer_id'] !== (int)$userId) {
+        $error = "❌ Only the buyer can request a refund.";
+    } elseif (!empty($order['funds_released'])) {
+        $error = "❌ Funds have already been released. You cannot request a refund.";
+    } else {
+        // Mark the order as disputed/refund requested
+        db_update('orders', [
+            'dispute'        => 1,
+            'dispute_reason' => $reason,
+            'status'         => 'refund_requested',
+            'dispute_at'     => date('Y-m-d H:i:s')
+        ], 'id = ?', [$orderId]);
+
+        // Notify all admins
+        $admins = db_get_rows("SELECT id FROM users WHERE role IN ('admin', 'super_admin')") ?: [];
+        foreach ($admins as $admin) {
+            notifyUser($admin['id'], 'refund_request', '🔴 Refund Requested', "Buyer requested a refund for Order #{$order['order_id']}.\nReason: {$reason}");
+        }
+
+        // Optional: Notify the seller
+        notifyUser($order['seller_id'], 'refund_requested', '⚠️ Refund Requested', "Buyer requested a refund for Order #{$order['order_id']}.\nReason: {$reason}");
+
+        logAudit($userId, 'refund_requested', 'order', $order['order_id'], $reason);
+        $success = "✅ Refund request sent to admin. Please wait for approval.";
+    }
+}
+
         // ---- Order actions ----
         if ($action === 'dispatch_product' && $isLoggedIn) {
             $order = db_get_row("SELECT * FROM orders WHERE id=? AND seller_id=?",[$_POST['order_id'],$userId]);
@@ -1138,13 +1341,26 @@ if ($action === 'initiate_card_payment' && $isLoggedIn) {
             } else $error = "❌ Order not ready or payment not verified.";
         }
         if ($action === 'confirm_receipt' && $isLoggedIn) {
-            $order = db_get_row("SELECT * FROM orders WHERE id=? AND buyer_id=?", [$_POST['order_id'], $userId]);
-            if ($order && $order['dispatched'] && !$order['received'] && $order['status'] === 'dispatched') {
-                db_update('orders', ['received' => 1, 'received_at' => date('Y-m-d H:i:s'), 'status' => 'completed'], 'id = ?', [$_POST['order_id']]);
-                notifyUser($order['seller_id'], 'product_received', '✅ Receipt confirmed', "Order #{$order['order_id']}: {$order['product_name']} was received by buyer.");
-                $success = "✅ Receipt confirmed!";
-            } else $error = "❌ Receipt cannot be confirmed yet.";
-        }
+    $order = db_get_row("SELECT * FROM orders WHERE id=? AND buyer_id=?", [$_POST['order_id'], $userId]);
+    if ($order && $order['dispatched'] && !$order['received'] && $order['status'] === 'dispatched') {
+        db_update('orders', [
+            'received'          => 1,
+            'received_at'       => date('Y-m-d H:i:s'),
+            'status'            => 'completed',
+            'completed_at'      => date('Y-m-d H:i:s'),
+            'funds_released'    => 1,
+            'funds_released_at' => date('Y-m-d H:i:s'),
+        ], 'id = ?', [$_POST['order_id']]);
+
+        // ✅ Recalculate trust scores
+        require_once 'trust_engine.php';
+        calculateUserTrustScore((int)$order['buyer_id']);
+        calculateUserTrustScore((int)$order['seller_id']);
+
+        notifyUser($order['seller_id'], 'product_received', '✅ Receipt confirmed', "Order #{$order['order_id']}: {$order['product_name']} was received by buyer.");
+        $success = "✅ Receipt confirmed!";
+    } else $error = "❌ Receipt cannot be confirmed yet.";
+}
 
         // ---- Articles & Comments ----
         if ($action === 'post_article' && $isLoggedIn && $role === 'specialist') {
@@ -1311,60 +1527,74 @@ if ($action === 'initiate_card_payment' && $isLoggedIn) {
                 exit;
             }
 
-                        if ($action === 'verify_buyer_code') {
-                header('Content-Type: application/json');
-                $aid = (int)($_POST['assignment_id'] ?? 0);
-                $code = strtoupper(trim($_POST['code'] ?? ''));
-                $condBuyer = in_array($_POST['condition_buyer'] ?? 'good', ['good','fair','poor','damaged'], true) ? $_POST['condition_buyer'] : 'good';
-                $condDriver = in_array($_POST['condition_driver'] ?? 'good', ['good','fair','poor','damaged'], true) ? $_POST['condition_driver'] : 'good';
-                $row = db_get_row("SELECT da.*, o.id AS order_pk, o.order_id AS order_num, o.buyer_collect_code, o.buyer_id, o.seller_id FROM delivery_assignments da JOIN orders o ON da.order_id = o.id WHERE da.id = ? AND da.driver_id = ?", [$aid, $driverId]);
-                if (!$row) { echo json_encode(['ok'=>false,'error'=>'Assignment not found']); exit; }
-                if (strtoupper($row['buyer_collect_code']) !== $code) { echo json_encode(['ok'=>false,'error'=>'Wrong buyer collect code']); exit; }
+if ($action === 'verify_buyer_code') { // We keep the action name so the driver UI doesn't break, but change the logic
+    header('Content-Type: application/json');
+    $aid = (int)($_POST['assignment_id'] ?? 0);
+    $code = strtoupper(trim($_POST['code'] ?? ''));
+    $condBuyer = in_array($_POST['condition_buyer'] ?? 'good', ['good','fair','poor','damaged'], true) ? $_POST['condition_buyer'] : 'good';
+    $condDriver = in_array($_POST['condition_driver'] ?? 'good', ['good','fair','poor','damaged'], true) ? $_POST['condition_driver'] : 'good';
+    
+    // Fetch the assignment and order
+    $row = db_get_row("SELECT da.*, o.id AS order_pk, o.order_id AS order_num, o.release_code, o.funds_released, o.buyer_id, o.seller_id FROM delivery_assignments da JOIN orders o ON da.order_id = o.id WHERE da.id = ? AND da.driver_id = ?", [$aid, $driverId]);
+    
+    if (!$row) { echo json_encode(['ok'=>false,'error'=>'Assignment not found']); exit; }
+    
+    // CRITICAL: Check if buyer has actually released funds first
+    if (empty($row['funds_released'])) {
+        echo json_encode(['ok'=>false,'error'=>'Cannot generate GRN. Buyer has not released funds yet.']); exit;
+    }
+    
+    // Check the code against the release_code, NOT the old buyer_collect_code
+    if (strtoupper($row['release_code']) !== $code) { 
+        echo json_encode(['ok'=>false,'error'=>'Wrong Release Code. Ask the buyer for the new code generated after they released funds.']); 
+        exit; 
+    }
 
-                // ── COPY / ORIGINAL DETECTION (mirrors admin handler) ──
-                $existingGrn = null;
-                try {
-                    $existingGrn = db_get_row(
-                        "SELECT id, generated_by_role FROM goods_received_notes WHERE order_id = ? ORDER BY id ASC LIMIT 1",
-                        [$row['order_pk']]
-                    );
-                } catch (Exception $e) {}
-                $isCopy     = $existingGrn ? 1 : 0;
-                $originalId = $existingGrn ? (int)$existingGrn['id'] : null;
+    // ── COPY / ORIGINAL DETECTION ──
+    $existingGrn = null;
+    try {
+        $existingGrn = db_get_row("SELECT id, generated_by_role FROM goods_received_notes WHERE order_id = ? ORDER BY id ASC LIMIT 1", [$row['order_pk']]);
+    } catch (Exception $e) {}
+    $isCopy     = $existingGrn ? 1 : 0;
+    $originalId = $existingGrn ? (int)$existingGrn['id'] : null;
 
-                $note = generateGoodsReceivedNote($row['order_pk'], $aid, $userId, $condBuyer, $condDriver);
-                if (!$note || !empty($note['error'])) {
-                    echo json_encode(['ok'=>false,'error'=>'Could not generate GRN','detail'=>$note['error'] ?? 'unknown']);
-                    exit;
-                }
+    // Generate the GRN
+    $note = generateGoodsReceivedNote($row['order_pk'], $aid, $userId, $condBuyer, $condDriver);
+    if (!$note || !empty($note['error'])) {
+        echo json_encode(['ok'=>false,'error'=>'Could not generate GRN','detail'=>$note['error'] ?? 'unknown']);
+        exit;
+    }
 
-                // Persist copy/original metadata on the new GRN
-                try {
-                    $grnCols = array_column(db_get_rows("SHOW COLUMNS FROM goods_received_notes") ?: [], 'Field');
-                    $payload = ['generated_by_role' => 'driver'];
-                    if (in_array('is_copy', $grnCols))     $payload['is_copy']     = $isCopy;
-                    if (in_array('original_id', $grnCols)) $payload['original_id'] = $originalId;
-                    db_update('goods_received_notes', $payload, 'id = ?', [$note['id']]);
-                } catch (Exception $e) {
-                    error_log("GRN copy-flag update failed: " . $e->getMessage());
-                }
+    // Persist copy/original metadata
+    try {
+        $grnCols = array_column(db_get_rows("SHOW COLUMNS FROM goods_received_notes") ?: [], 'Field');
+        $payload = ['generated_by_role' => 'driver'];
+        if (in_array('is_copy', $grnCols))     $payload['is_copy']     = $isCopy;
+        if (in_array('original_id', $grnCols)) $payload['original_id'] = $originalId;
+        db_update('goods_received_notes', $payload, 'id = ?', [$note['id']]);
+    } catch (Exception $e) {}
 
-                $finalKm = (float)($row['actual_distance_km'] ?: $row['pickup_to_dropoff_km']);
-                $finalCost = calculateDeliveryCost($driverData, $finalKm);
-                db_update('delivery_assignments', ['status'=>'delivered','delivered_at'=>date('Y-m-d H:i:s'),'actual_distance_km'=>$finalKm,'fuel_litres_est'=>$finalCost['fuel_litres'],'fuel_cost_est'=>$finalCost['fuel_cost'],'driver_wage_est'=>$finalCost['driver_earning'],'total_earnings'=>$finalCost['driver_earning']], 'id = ?', [$aid]);
-                try { db_update('orders', ['receipt_note_id' => $note['id'], 'status' => 'confirmed', 'delivered_at' => date('Y-m-d H:i:s')], 'id = ?', [$row['order_pk']]); } catch (Exception $e) {}
-                notifyUser($row['buyer_id'], 'receipt_ready', '✅ Goods Received Note generated', "Order #{$row['order_num']} — GRN {$note['note_number']} is ready.\n\nYou can now release the funds from escrow to the seller.");
-                notifyUser($row['seller_id'], 'receipt_ready', '📦 Delivered — buyer confirmed', "Order #{$row['order_num']} reached the buyer in {$condBuyer} condition.\n\nAwaiting buyer to release escrow funds.");
-                if ($condBuyer !== 'good') { $admins = db_get_rows("SELECT id FROM users WHERE role IN ('admin','super_admin')") ?: []; foreach ($admins as $ad) notifyUser($ad['id'], 'condition_flag', '⚠️ Condition flagged', "Order #{$row['order_num']}: Buyer marked '{$condBuyer}'."); }
-                logAudit($userId, 'grn_generated', 'order', $row['order_num'], "GRN {$note['note_number']}" . ($isCopy ? " [COPY of #{$originalId}]" : ""));
-                echo json_encode([
-                    'ok'          => true,
-                    'note_number' => $note['note_number'],
-                    'is_copy'     => $isCopy,
-                    'note_url'    => 'note.php?type=receipt&id='.$note['id'].'&hash='.$note['hash']
-                ]);
-                exit;
-            }
+    // Finalize the delivery assignment
+    $finalKm = (float)($row['actual_distance_km'] ?: $row['pickup_to_dropoff_km']);
+    $finalCost = calculateDeliveryCost($driverData, $finalKm);
+    db_update('delivery_assignments', ['status'=>'delivered','delivered_at'=>date('Y-m-d H:i:s'),'actual_distance_km'=>$finalKm,'fuel_litres_est'=>$finalCost['fuel_litres'],'fuel_cost_est'=>$finalCost['fuel_cost'],'driver_wage_est'=>$finalCost['driver_earning'],'total_earnings'=>$finalCost['driver_earning']], 'id = ?', [$aid]);
+    
+    // Update order with GRN
+    try { db_update('orders', ['receipt_note_id' => $note['id'], 'status' => 'completed', 'delivered_at' => date('Y-m-d H:i:s')], 'id = ?', [$row['order_pk']]); } catch (Exception $e) {}
+    
+    notifyUser($row['buyer_id'], 'receipt_ready', '✅ Goods Received Note generated', "Order #{$row['order_num']} — GRN {$note['note_number']} is ready. The transaction is complete.");
+    notifyUser($row['seller_id'], 'receipt_ready', '📦 Delivered & GRN Generated', "Order #{$row['order_num']} reached the buyer and GRN {$note['note_number']} was generated.");
+    
+    logAudit($userId, 'grn_generated', 'order', $row['order_num'], "GRN {$note['note_number']}" . ($isCopy ? " [COPY of #{$originalId}]" : ""));
+    
+    echo json_encode([
+        'ok'          => true,
+        'note_number' => $note['note_number'],
+        'is_copy'     => $isCopy,
+        'note_url'    => 'note.php?type=receipt&id='.$note['id'].'&hash='.$note['hash']
+    ]);
+    exit;
+}
             if ($action === 'driver_log_location') {
                 $lat = (float)$_POST['lat']; $lng = (float)$_POST['lng']; $acc = (int)($_POST['accuracy'] ?? 0);
                 $aid = !empty($_POST['assignment_id']) ? (int)$_POST['assignment_id'] : null;
@@ -1454,15 +1684,22 @@ if ($isLoggedIn) {
     $stats['tp'] = count($myProducts);
 
     if (isSellerRole($role)) {
+        // Seller's sales (what they sold to others)
         $mySales = db_get_rows("SELECT * FROM orders WHERE seller_id = ? ORDER BY ordered_at DESC", [$userId]) ?: [];
         sortOrdersByStatusThenDate($mySales);
+        
         $stats['ts'] = db_get_value("SELECT COALESCE(SUM(subtotal),0) FROM orders WHERE seller_id = ? AND funds_released=1", [$userId]);
         $stats['pending'] = db_get_value("SELECT COALESCE(SUM(subtotal),0) FROM orders WHERE seller_id = ? AND funds_released=0 AND status NOT IN('refunded','refund_requested')", [$userId]);
+        
+        // Buyer's orders (what they bought from others) - Keep this separate!
         $myOrders = db_get_rows("SELECT * FROM orders WHERE buyer_id = ? ORDER BY ordered_at DESC", [$userId]) ?: [];
-        $allFarmerOrders = array_merge($mySales, $myOrders);
-        sortOrdersByStatusThenDate($allFarmerOrders);
-        $myOrders = $allFarmerOrders;
-        foreach ($mySales as $s) { if (!empty($s['pickup_code']) && empty($s['dispatched']) && !empty($s['payment_verified'])) $myPendingPickupCodes[] = $s; }
+        sortOrdersByStatusThenDate($myOrders);
+        
+        foreach ($mySales as $s) { 
+            if (!empty($s['pickup_code']) && empty($s['dispatched']) && !empty($s['payment_verified'])) {
+                $myPendingPickupCodes[] = $s; 
+            }
+        }
     } elseif ($role === 'buyer') {
         $myOrders = db_get_rows("SELECT * FROM orders WHERE buyer_id = ? ORDER BY ordered_at DESC", [$userId]) ?: [];
         sortOrdersByStatusThenDate($myOrders);
@@ -1577,17 +1814,16 @@ if ($isLoggedIn && $role !== 'driver') {
     } catch (Exception $e) {}
 }
 
-$trustScore = 50;
-if ($isLoggedIn && $role !== 'driver') {
+// Trust score is maintained by trust_engine.php — just read it
+$trustScore = 30;
+if ($isLoggedIn) {
     try {
-        if (!empty($userEmail)) $trustScore += 10;
-        if (!empty($userPhone)) $trustScore += 10;
-        if (!empty(db_get_value("SELECT profile_image FROM users WHERE id = ?", [$userId]))) $trustScore += 10;
-        if ((int) db_get_value("SELECT COUNT(*) FROM orders WHERE (buyer_id = ? OR seller_id = ?) AND status = 'completed'", [$userId, $userId]) >= 5) $trustScore += 10;
-        if ((int) db_get_value("SELECT DATEDIFF(NOW(), created_at) FROM users WHERE id = ?", [$userId]) >= 30) $trustScore += 10;
-        if ((int) db_get_value("SELECT is_banned FROM users WHERE id = ?", [$userId])) $trustScore = 0;
-        $trustScore = max(0, min(100, $trustScore));
-    } catch (Exception $e) {}
+        $ts = db_get_value("SELECT trust_score FROM users WHERE id = ?", [$userId]);
+        if ($ts !== null && $ts !== false) $trustScore = (int)$ts;
+    } catch (Exception $e) {
+        // Column missing — safe fallback
+        $trustScore = 30;
+    }
 }
 
 $recommendations = [];
@@ -2196,6 +2432,63 @@ switch ($activeSection) {
         .stk-loading-overlay.show { display: flex; }
         .stk-spinner { width: 40px; height: 40px; border: 4px solid #E5E7EB; border-top-color: #059669; border-radius: 50%; animation: spin 1s linear infinite; margin-bottom: 1rem; }
         @keyframes spin { to { transform: rotate(360deg); } }
+
+                /* ===== STK WAITING & SUCCESS PANELS ===== */
+        .stk-wait-panel, .stk-success-panel {
+            display: none;
+            text-align: center;
+            padding: 2rem 1rem;
+            animation: fadeIn 0.3s ease;
+        }
+        .stk-wait-panel.show, .stk-success-panel.show {
+            display: block;
+        }
+        .stk-wait-spinner {
+            width: 60px;
+            height: 60px;
+            border: 4px solid #E5E7EB;
+            border-top-color: #059669;
+            border-radius: 50%;
+            animation: spin 1s linear infinite;
+            margin: 0 auto 1.5rem;
+        }
+        .stk-wait-title {
+            font-size: 1.2rem;
+            font-weight: 800;
+            color: #111827;
+            margin-bottom: 0.5rem;
+        }
+        .stk-wait-desc {
+            font-size: 0.9rem;
+            color: #6B7280;
+            margin-bottom: 1.5rem;
+            line-height: 1.5;
+        }
+        .stk-wait-amount {
+            font-size: 1.5rem;
+            font-weight: 800;
+            color: #059669;
+            margin-bottom: 1rem;
+        }
+        .stk-wait-timer {
+            font-size: 0.85rem;
+            font-weight: 600;
+            color: #EF4444;
+            background: #FEF2F2;
+            display: inline-block;
+            padding: 0.4rem 1rem;
+            border-radius: 20px;
+        }
+        .stk-success-icon {
+            font-size: 4rem;
+            color: #10B981;
+            margin-bottom: 1rem;
+            animation: scaleIn 0.4s ease;
+        }
+        @keyframes scaleIn {
+            from { transform: scale(0.5); opacity: 0; }
+            to { transform: scale(1); opacity: 1; }
+        }
 
         /* ★ PHOTO UPLOAD — image preview styling */
         .product-image-preview { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .5rem; }
@@ -3325,16 +3618,6 @@ switch ($activeSection) {
                                             Buy multiple items — one M-Pesa prompt
                                         </small>
 
-                                        <!-- Existing: Add to Cart -->
-<button type="button" class="btn-add-cart" onclick="addToCart(<?= (int)$p['id'] ?>)">
-  <i class="fas fa-cart-plus"></i> Add to Cart
-</button>
-
-<!-- NEW: Buy Now (opens the checkout modal directly for this product) -->
-<button type="button" class="btn-buy-now" onclick="openStkModal(<?= (int)$p['id'] ?>, <?= json_encode($p['name']) ?>, <?= (float)$p['price'] ?>, <?= json_encode($p['unit'] ?? 'unit') ?>, <?= (int)$p['quantity'] ?>)">
-  <i class="fas fa-bolt"></i> Buy Now
-</button>
-
                                     <?php endif; ?>
                                 <?php else: ?>
                                     <div style="background:#F8FAF9;border-radius:10px;padding:.8rem;text-align:center;border:1.5px dashed #E8ECEA"><p style="font-size:.75rem;color:#6B9080;margin-bottom:.4rem">Login to purchase</p><a href="login.php" class="btn btn-primary btn-sm"><i class="fas fa-sign-in-alt"></i> Login</a></div>
@@ -3431,11 +3714,11 @@ switch ($activeSection) {
                     <td><?=htmlspecialchars($o['buyer_name'])?></td>
                     <td><strong>KES <?=number_format($o['subtotal'],0)?></strong></td>
                     <td><?=getPaymentMethodLabel($o['payment_method']??'mpesa')?></td>
-                    <td>
-                        <?php if(!empty($o['pickup_code']) && empty($o['dispatched']) && !empty($o['payment_verified'])): ?>
-                            <code class="pickup-badge" onclick="copyCode('<?=htmlspecialchars($o['pickup_code'])?>')" title="Click to copy"><?=htmlspecialchars($o['pickup_code'])?></code>
-                        <?php elseif(!empty($o['dispatched']) || !empty($o['delivery_note_id'])): ?>
-                            <span style="font-size:.65rem;color:#0B8457"><i class="fas fa-check"></i> Used</span>
+                                        <td>
+                        <?php if (!empty($o['delivery_note_id'])): ?>
+                            <span style="font-size:.65rem;color:#9CA3AF;"><i class="fas fa-check-circle"></i> Used</span>
+                        <?php elseif (!empty($o['pickup_code'])): ?>
+                            <code class="pickup-badge" onclick="copyCode('<?=htmlspecialchars($o['pickup_code'])?>')" title="Click to copy" style="background:#FFF3CD;border-color:#856404;color:#856404"><?=htmlspecialchars($o['pickup_code'])?></code>
                         <?php else: ?>
                             <span style="font-size:.65rem;color:#95B7A8">—</span>
                         <?php endif; ?>
@@ -3462,14 +3745,25 @@ switch ($activeSection) {
     </div>
     <?php endif; ?>
 
-    <!-- My Orders -->
-    <?php if($role === 'buyer' || isSellerRole($role)): ?>
-    <div id="section-orders" class="section-page <?=$activeSection=='orders'?'active':''?>">
-        <?php if(!empty($myOrders)): ?>
-        <div class="card">
-            <div class="card-header"><div class="card-title"><i class="fas fa-shopping-cart"></i> My Orders (<?=count($myOrders)?>)</div></div>
-            <div class="card-body"><table class="table" id="ordersTable">
-                <thead><tr><th>Order</th><th>Product</th><th>Total</th><th>Method</th><th>Your Code</th><th>Status</th><th>Action</th></tr></thead>
+<!-- My Orders -->
+<?php if($role === 'buyer' || isSellerRole($role)): ?>
+<div id="section-orders" class="section-page <?=$activeSection=='orders'?'active':''?>">
+    <?php if(!empty($myOrders)): ?>
+    <div class="card">
+        <div class="card-header"><div class="card-title"><i class="fas fa-shopping-cart"></i> My Orders (<?=count($myOrders)?>)</div></div>
+        <div class="card-body">
+            <table class="table" id="ordersTable">
+                <thead>
+                    <tr>
+                        <th>Order</th>
+                        <th>Product</th>
+                        <th>Total</th>
+                        <th>Method</th>
+                        <th>Your Code</th>
+                        <th>Status</th>
+                        <th>Action</th>
+                    </tr>
+                </thead>
                 <tbody>
                 <?php foreach($myOrders as $o):?>
                 <tr data-order-id="<?=$o['id']?>" data-status="<?=$o['status']?>">
@@ -3477,29 +3771,69 @@ switch ($activeSection) {
                     <td><?=htmlspecialchars($o['product_name'])?></td>
                     <td>KES <?=number_format($o['total_amount'],0)?></td>
                     <td><?=getPaymentMethodLabel($o['payment_method']??'mpesa')?></td>
+                    
+                                        <!-- YOUR CODE COLUMN -->
                     <td>
-                        <?php if(!empty($o['buyer_collect_code'])): ?>
+                        <?php if (!empty($o['release_code'])): ?>
+                            <div style="font-size:0.7rem; color:#0B8457; font-weight:bold; margin-bottom: 2px;">Release Code:</div>
+                            <code class="pickup-badge" onclick="copyCode('<?=htmlspecialchars($o['release_code'])?>')" title="Click to copy" style="background:#E8FFF3;border-color:#0B8457;color:#0B8457; font-size: 1rem;"><?=htmlspecialchars($o['release_code'])?></code>
+                        <?php elseif(!empty($o['buyer_collect_code']) && !$o['funds_released']): ?>
+                            <div style="font-size:0.7rem; color:#6B7280; margin-bottom: 2px;">Goods Code:</div>
                             <code class="pickup-badge" onclick="copyCode('<?=htmlspecialchars($o['buyer_collect_code'])?>')" title="Click to copy" style="background:#E8FFF3;border-color:#0B8457;color:#0B8457"><?=htmlspecialchars($o['buyer_collect_code'])?></code>
+                        <?php elseif(!empty($o['delivery_note_id'])): ?>
+                            <!-- Hide the code once DN is generated -->
+                            <span style="font-size:.65rem;color:#9CA3AF;"><i class="fas fa-check-circle"></i> Code Used</span>
                         <?php elseif(in_array($o['status'], ['pending_payment','payment_held'], true)): ?>
                             <span style="font-size:.68rem;color:#6B9080">After pickup</span>
                         <?php else: ?>
                             <span style="font-size:.65rem;color:#95B7A8">—</span>
                         <?php endif; ?>
                     </td>
-                    <td><span class="badge badge-<?=getStatusClass($o['status'])?>"><?=getStatusLabel($o['status'])?></span><?=renderEscrowBar($o)?></td>
+
+                    <!-- STATUS COLUMN -->
                     <td>
-                        <?php if(!$o['funds_released'] && !$o['dispute'] &&
+                        <span class="badge badge-<?=getStatusClass($o['status'])?>"><?=getStatusLabel($o['status'])?></span>
+                        <?=renderEscrowBar($o)?>
+                    </td>
+
+                    <!-- ACTION COLUMN -->
+                    <td style="min-width: 200px;">
+                        <?php 
+                        // STRICT CHECK: Only the specific buyer can release funds to the seller
+                        $isBuyerOfThisOrder = ((int)$o['buyer_id'] === (int)$userId);
+                        ?>
+                        
+                        <?php if($isBuyerOfThisOrder && !$o['funds_released'] && !$o['dispute'] &&
                             (in_array($o['status'], ['dispatched','confirmed'], true)
                              || !empty($o['delivery_note_id'])
                              || !empty($o['receipt_note_id'])
                              || !empty($o['buyer_collect_code']))):?>
-                            <form method="POST" style="display:inline" onsubmit="return confirmReceipt(this, <?=$o['id']?>)"><input type="hidden" name="action" value="confirm_receipt"><input type="hidden" name="order_id" value="<?=$o['id']?>"><input type="hidden" name="csrf_token" value="<?=htmlspecialchars($csrf_token, ENT_QUOTES)?>"><button type="submit" class="btn btn-success btn-sm" title="Release funds to seller" style="background:#0B8457">💸 Release Funds</button></form>
+                            
+                            <form method="POST" style="display:inline" onsubmit="return confirm('Are you sure you want to release funds to the seller? This action cannot be undone.');">
+                                <input type="hidden" name="action" value="release_funds">
+                                <input type="hidden" name="order_id" value="<?=$o['id']?>">
+                                <input type="hidden" name="csrf_token" value="<?=htmlspecialchars($csrf_token, ENT_QUOTES)?>">
+                                <button type="submit" class="btn btn-success btn-sm" title="Release funds to seller" style="background:#0B8457">💸 Release Funds</button>
+                            </form>
                         <?php endif;?>
-                        <?php if(!empty($o['delivery_note_id'])): ?><a href="note.php?type=delivery&id=<?=(int)$o['delivery_note_id']?>" target="_blank" class="btn btn-outline btn-sm">📄 DN</a><?php endif;?>
-                        <?php if(!empty($o['receipt_note_id'])): ?><a href="note.php?type=receipt&id=<?=(int)$o['receipt_note_id']?>" target="_blank" class="btn btn-warning btn-sm">✅ GRN</a><?php endif;?>
+
+                        <?php if(!empty($o['delivery_note_id'])): ?>
+                            <a href="note.php?type=delivery&id=<?=(int)$o['delivery_note_id']?>" target="_blank" class="btn btn-outline btn-sm">📄 DN</a>
+                        <?php endif;?>
+                        
+                        <?php if(!empty($o['receipt_note_id'])): ?>
+                            <a href="note.php?type=receipt&id=<?=(int)$o['receipt_note_id']?>" target="_blank" class="btn btn-warning btn-sm">✅ GRN</a>
+                        <?php endif;?>
+                        
                         <?php if((!$o['dispute'] && !$o['funds_released'] && $o['status'] !== 'refunded' && $o['status'] !== 'pending_payment') || ($o['status'] === 'pending_payment')):?>
-                            <form method="POST" style="display:inline;margin-left:.2rem" onsubmit="return requestRefund(this, <?=$o['id']?>)"><input type="hidden" name="action" value="request_refund"><input type="hidden" name="order_id" value="<?=$o['id']?>"><input type="hidden" name="csrf_token" value="<?=htmlspecialchars($csrf_token, ENT_QUOTES)?>"><button type="submit" class="btn btn-danger btn-sm">🔴 Refund</button></form>
+                            <form method="POST" style="display:inline;margin-left:.2rem" onsubmit="return requestRefund(this, <?=$o['id']?>)">
+                                <input type="hidden" name="action" value="request_refund">
+                                <input type="hidden" name="order_id" value="<?=$o['id']?>">
+                                <input type="hidden" name="csrf_token" value="<?=htmlspecialchars($csrf_token, ENT_QUOTES)?>">
+                                <button type="submit" class="btn btn-danger btn-sm">🔴 Refund</button>
+                            </form>
                         <?php endif;?>
+                        
                         <?php if($o['status'] === 'completed' && (int)$o['seller_id'] !== (int)$userId): ?>
                             <button type="button" class="btn btn-warning btn-sm" onclick="openRatingModal(<?=$o['id']?>, 'seller', 'Seller')">⭐ Rate seller</button>
                             <button type="button" class="btn btn-warning btn-sm" onclick="openRatingModal(<?=$o['id']?>, 'driver', 'Driver')">⭐ Rate driver</button>
@@ -3509,13 +3843,19 @@ switch ($activeSection) {
                 </tr>
                 <?php endforeach;?>
                 </tbody>
-            </table></div>
+            </table>
         </div>
-        <?php else: ?>
-            <div class="empty-state pos"><i class="fas fa-shopping-cart empty-icon"></i><h3>No orders yet</h3><p>Browse the marketplace to place your first order.</p><a href="dashboard.php?section=marketplace" class="btn btn-primary"><i class="fas fa-store"></i> Browse Marketplace</a></div>
-        <?php endif; ?>
     </div>
+    <?php else: ?>
+        <div class="empty-state pos">
+            <i class="fas fa-shopping-cart empty-icon"></i>
+            <h3>No orders yet</h3>
+            <p>Browse the marketplace to place your first order.</p>
+            <a href="dashboard.php?section=marketplace" class="btn btn-primary"><i class="fas fa-store"></i> Browse Marketplace</a>
+        </div>
     <?php endif; ?>
+</div>
+<?php endif; ?>
 
     <!-- Messages -->
     <div id="section-messages" class="section-page <?=$activeSection=='messages'?'active':''?>">
@@ -3713,6 +4053,30 @@ switch ($activeSection) {
                 <div class="stk-spinner"></div>
                 <div style="font-weight:600;color:#374151">Processing...</div>
             </div>
+
+                        <!-- CART: WAITING PANEL -->
+            <div id="cartStkWaitPanel" class="stk-wait-panel">
+                <div class="stk-wait-spinner"></div>
+                <div class="stk-wait-title">Check your phone</div>
+                <div class="stk-wait-desc">
+                    Enter your M-Pesa PIN on the prompt sent to<br>
+                    <strong id="cartWaitPhone">07XX XXX XXX</strong>
+                </div>
+                <div class="stk-wait-amount" id="cartWaitAmount">KES 0</div>
+                <div class="stk-wait-timer" id="cartWaitTimer">90 seconds remaining</div>
+                <div style="margin-top:1.5rem;">
+                    <button type="button" class="btn btn-outline" onclick="cancelStkWait('cart')">Cancel</button>
+                </div>
+            </div>
+
+            <!-- CART: SUCCESS PANEL -->
+            <div id="cartStkSuccessPanel" class="stk-success-panel">
+                <i class="fas fa-check-circle stk-success-icon"></i>
+                <div class="stk-wait-title" style="color:#059669">Payment Received!</div>
+                <div class="stk-wait-desc">Your cart items are paid for and held in ESCROW.</div>
+                <a href="dashboard.php?section=orders" class="btn btn-primary" style="width:100%; margin-top:1rem;">View My Orders</a>
+            </div>
+
             <form method="POST" id="cartCheckoutForm" onsubmit="return submitCartCheckout(event);">
     <input type="hidden" name="csrf_token" value="<?=htmlspecialchars($csrf_token, ENT_QUOTES)?>">
     <input type="hidden" name="action" id="cartAction" value="initiate_cart_stk_payment">
@@ -3742,6 +4106,13 @@ switch ($activeSection) {
         </div>
     </div>
 </div>
+            <!-- SINGLE PRODUCT: SUCCESS PANEL -->
+            <div id="singleStkSuccessPanel" class="stk-success-panel">
+                <i class="fas fa-check-circle stk-success-icon"></i>
+                <div class="stk-wait-title" style="color:#059669">Payment Received!</div>
+                <div class="stk-wait-desc">Your funds are safely held in ESCROW. The seller has been notified to dispatch.</div>
+                <a href="dashboard.php?section=orders" class="btn btn-primary" style="width:100%; margin-top:1rem;">View My Orders</a>
+            </div>
 <?php endif; ?>
 
 <!-- SINGLE PRODUCT CHECKOUT (M-PESA OR CARD) -->
@@ -3755,6 +4126,29 @@ switch ($activeSection) {
             <div id="stkLoading" class="stk-loading-overlay">
                 <div class="stk-spinner"></div>
                 <div style="font-weight:600;color:#374151">Processing...</div>
+            </div>
+
+                        <!-- SINGLE PRODUCT: WAITING PANEL -->
+            <div id="singleStkWaitPanel" class="stk-wait-panel">
+                <div class="stk-wait-spinner"></div>
+                <div class="stk-wait-title">Check your phone</div>
+                <div class="stk-wait-desc">
+                    Enter your M-Pesa PIN on the prompt sent to<br>
+                    <strong id="singleWaitPhone">07XX XXX XXX</strong>
+                </div>
+                <div class="stk-wait-amount" id="singleWaitAmount">KES 0</div>
+                <div class="stk-wait-timer" id="singleWaitTimer">90 seconds remaining</div>
+                <div style="margin-top:1.5rem;">
+                    <button type="button" class="btn btn-outline" onclick="cancelStkWait('single')">Cancel</button>
+                </div>
+            </div>
+
+            <!-- SINGLE PRODUCT: SUCCESS PANEL -->
+            <div id="singleStkSuccessPanel" class="stk-success-panel">
+                <i class="fas fa-check-circle stk-success-icon"></i>
+                <div class="stk-wait-title" style="color:#059669">Payment Received!</div>
+                <div class="stk-wait-desc">Your funds are safely held in ESCROW. The seller has been notified to dispatch.</div>
+                <a href="dashboard.php?section=orders" class="btn btn-primary" style="width:100%; margin-top:1rem;">View My Orders</a>
             </div>
             
             <div class="stk-product-summary">
@@ -3823,6 +4217,7 @@ switch ($activeSection) {
                         <i class="fas fa-shield-alt"></i> Pay with M-Pesa
                     </button>
                 </div>
+                                    <div id="stkFeedback" class="stk-feedback" role="status" aria-live="polite"></div>
             </form>
 
            <!-- CARD FORM — Paystack hosted checkout -->
@@ -4077,13 +4472,24 @@ async function submitCartCheckout(event) {
     event.preventDefault();
     const form = event.target;
     const button = document.getElementById('cartPayBtn');
-    const feedback = document.getElementById('cartCheckoutFeedback');
     const loader = document.getElementById('cartStkLoading');
-    if (!button || !feedback) return false;
+    
+    // Get action to see if it's M-Pesa or Card
+    const action = document.getElementById('cartAction').value;
+    if (action === 'initiate_cart_card_payment') {
+        // Let the existing card logic run (if you have one)
+        button.disabled = true;
+        button.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Processing...';
+        form.submit(); // Bypass AJAX for card to keep it simple
+        return false;
+    }
+
+    // M-Pesa Flow
+    const phone = document.getElementById('cartPhone').value.trim();
+    const total = <?= $cartTotal ?>; // From PHP
 
     button.disabled = true;
-    button.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Processing...';
-    feedback.className = 'stk-feedback';
+    button.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Initiating...';
     if (loader) loader.classList.add('show');
 
     try {
@@ -4092,36 +4498,21 @@ async function submitCartCheckout(event) {
             body: new FormData(form),
             headers: { 'X-Requested-With': 'XMLHttpRequest' }
         });
-        const contentType = response.headers.get('content-type') || '';
-        if (contentType.includes('application/json')) {
-            const result = await response.json();
-            if (result.ok && result.redirect) {
-                window.location.href = result.redirect;
-                return false;
-            }
-            throw new Error(result.error || 'Could not start checkout.');
+        
+        const data = await response.json();
+        
+        if (loader) loader.classList.remove('show');
+        
+        if (data.ok) {
+            startPaymentPolling('cart', data.checkout_request_id, phone, total);
+        } else {
+            throw new Error(data.error || 'Could not start checkout.');
         }
-
-        const html = await response.text();
-        const responseDocument = new DOMParser().parseFromString(html, 'text/html');
-        const success = responseDocument.querySelector('.msg-success');
-        const error = responseDocument.querySelector('.msg-error');
-        if (success) {
-            feedback.className = 'stk-feedback info';
-            feedback.textContent = success.textContent.trim();
-            button.innerHTML = '<i class="fas fa-check-circle"></i> Awaiting payment...';
-            if (loader) loader.classList.remove('show');
-            window.setTimeout(function () { window.location.reload(); }, 25000);
-            return false;
-        }
-        throw new Error(error ? error.textContent.trim() : 'Could not start checkout.');
     } catch (error) {
-        feedback.className = 'stk-feedback error';
-        feedback.textContent = error.message || 'Checkout failed. Please try again.';
+        if (loader) loader.classList.remove('show');
         button.disabled = false;
         button.innerHTML = '<i class="fas fa-lock"></i> Try Again';
-    } finally {
-        if (loader) loader.classList.remove('show');
+        showToast('❌ Error', error.message || 'Checkout failed. Please try again.');
     }
     return false;
 }
@@ -4252,7 +4643,6 @@ let currentProductUnit = 'unit';
 function openStkModal(productId, productName, price, maxQty, unit, totalDisplay) {
     document.getElementById('stkProductId').value = productId;
     document.getElementById('stkProductName').textContent = productName;
-    document.getElementById('stkProductPrice').textContent = 'KES ' + Number(price).toLocaleString();
     document.getElementById('stkQuantity').value = 1;
     document.getElementById('cardQuantity').value = 1;
     document.getElementById('stkQuantity').max = maxQty;
@@ -4274,6 +4664,9 @@ function openStkModal(productId, productName, price, maxQty, unit, totalDisplay)
 
     updateStkTotal();
     document.getElementById('stkCheckoutModal').classList.add('show');
+}
+function closeStkModal() {
+    document.getElementById('stkCheckoutModal').classList.remove('show');
 }
 
 function switchPaymentMethod(method) {
@@ -4306,12 +4699,24 @@ function switchPaymentMethod(method) {
     }
 }
 
+function updateStkTotal() {
+    const price = parseFloat(currentProductPrice) || 0;
+    const qty   = parseFloat(document.getElementById('stkQuantity').value || 0);
+    const sub   = price * qty;
+    const fee   = calculateServiceFeeClient(sub); // <-- FIXED
+    const total = sub + fee;
+    document.getElementById('stkSubtotal').textContent = 'KES ' + sub.toLocaleString();
+    document.getElementById('stkFee').textContent      = 'KES ' + fee.toLocaleString();
+    document.getElementById('stkTotalMpesa').textContent = 'KES ' + total.toLocaleString();
+    document.getElementById('stkTotal').textContent    = 'KES ' + total.toLocaleString();
+}
+
 // Mirror of updateStkTotal for the card tab
 function updateCardTotal() {
     const price = parseFloat(currentProductPrice) || 0;
     const qty   = parseFloat(document.getElementById('cardQuantity').value || 0);
     const sub   = price * qty;
-    const fee   = calcServiceFee(sub);
+    const fee   = calculateServiceFeeClient(sub); // <-- FIXED
     const total = sub + fee;
     document.getElementById('cardSubtotal').textContent = 'KES ' + sub.toLocaleString();
     document.getElementById('cardFee').textContent      = 'KES ' + fee.toLocaleString();
@@ -4379,8 +4784,7 @@ function submitStkCheckout(event) {
     const safRegex = /^(?:\+?254|0)?(7[0-9]{8}|1[0-9]{8})$/;
 
     if (!safRegex.test(phone)) {
-        feedback.className = 'stk-feedback error';
-        feedback.innerHTML = '<i class="fas fa-exclamation-triangle"></i> Invalid format. Enter a valid Safaricom number.';
+        showToast('❌ Error', 'Invalid format. Enter a valid Safaricom number.');
         phoneInput.parentElement.style.borderColor = '#DC2626';
         return;
     } else {
@@ -4390,34 +4794,36 @@ function submitStkCheckout(event) {
     btn.disabled = true;
     btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Initiating...';
     if (loader) loader.classList.add('show');
-    feedback.className = 'stk-feedback';
+    
+    // Calculate total for the UI panel
+    const qty = parseFloat(document.getElementById('stkQuantity').value) || 1;
+    const sub = currentProductPrice * qty;
+    const fee = calculateServiceFeeClient(sub);
+    const total = sub + fee;
 
     const formData = new FormData(event.target);
-    fetch(window.location.href, { method: 'POST', body: formData, headers: { 'X-Requested-With': 'XMLHttpRequest' } })
-    .then(r => r.text())
-    .then(html => {
+    fetch(window.location.href, { 
+        method: 'POST', 
+        body: formData, 
+        headers: { 'X-Requested-With': 'XMLHttpRequest' } 
+    })
+    .then(r => r.json())
+    .then(data => {
         if (loader) loader.classList.remove('show');
-        if (html.includes('STK prompt sent') || html.includes('msg-success')) {
-            feedback.className = 'stk-feedback info';
-            feedback.innerHTML = '📱 <strong>Prompt sent!</strong> Check your phone and enter your M-Pesa PIN.';
-            btn.innerHTML = '<i class="fas fa-check-circle"></i> Awaiting PIN...';
-            setTimeout(() => { window.location.reload(); }, 25000);
+        if (data.ok) {
+            // Start the polling magic
+            startPaymentPolling('single', data.checkout_request_id, phone, total);
         } else {
             btn.disabled = false;
             btn.innerHTML = '<i class="fas fa-shield-alt"></i> Try Again';
-            feedback.className = 'stk-feedback error';
-            const parser = new DOMParser();
-            const doc = parser.parseFromString(html, 'text/html');
-            const err = doc.querySelector('.msg-error');
-            feedback.innerHTML = err ? err.innerHTML : '❌ Failed to initiate payment.';
+            showToast('❌ Error', data.error || 'Failed to initiate payment.');
         }
     })
     .catch(() => {
         if (loader) loader.classList.remove('show');
         btn.disabled = false;
         btn.innerHTML = '<i class="fas fa-shield-alt"></i> Try Again';
-        feedback.className = 'stk-feedback error';
-        feedback.innerHTML = '❌ Network error. Please try again.';
+        showToast('❌ Error', 'Network error. Please try again.');
     });
 }
 
@@ -4490,6 +4896,23 @@ function showAPM() { document.getElementById('add-product')?.scrollIntoView({beh
 function dispatchOrder(form, orderId) { if (!confirm('Dispatch this order?')) return false; const btn = form.querySelector('button[type="submit"]'); btn.disabled = true; fetch('', {method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'action=dispatch_product&order_id=' + orderId + '&csrf_token=<?=$csrf_token?>'}).then(() => location.reload()).catch(() => { alert('Failed.'); btn.disabled = false; }); return false; }
 function confirmReceipt(form, orderId) { if (!confirm('Release funds to the seller? This cannot be undone.')) return false; const btn = form.querySelector('button[type="submit"]'); btn.disabled = true; fetch('', {method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'action=confirm_receipt&order_id=' + orderId + '&csrf_token=<?=$csrf_token?>'}).then(() => location.reload()).catch(() => { alert('Failed.'); btn.disabled = false; }); return false; }
 function requestRefund(form, orderId) { if (!confirm('Request a refund?')) return false; const btn = form.querySelector('button[type="submit"]'); btn.disabled = true; fetch('', {method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'action=request_refund&order_id=' + orderId + '&csrf_token=<?=$csrf_token?>'}).then(() => location.reload()).catch(() => { alert('Failed.'); btn.disabled = false; }); return false; }
+
+function requestRefund(form, orderId) {
+    let reason = prompt("Please enter the reason for requesting a refund:");
+    if (reason === null || reason.trim() === "") {
+        alert("Refund cancelled. A reason is required.");
+        return false;
+    }
+    
+    // Create a hidden input to send the reason to PHP
+    let input = document.createElement("input");
+    input.type = "hidden";
+    input.name = "dispute_reason"; // Matches the PHP handler
+    input.value = reason;
+    form.appendChild(input);
+    
+    return true; // Proceed with form submission
+}
 
 /* ============================================================
    PRODUCTS
@@ -4680,6 +5103,96 @@ const driverChatBox = document.getElementById('driverChatBox'); if (driverChatBo
 (function initSalesChart() { const canvas = document.getElementById('salesChart'); if (!canvas || typeof Chart === 'undefined') return; const ctx = canvas.getContext('2d'); const gradient = ctx.createLinearGradient(0, 0, 0, 220); gradient.addColorStop(0, 'rgba(82, 183, 136, 0.35)'); gradient.addColorStop(1, 'rgba(82, 183, 136, 0.02)'); new Chart(ctx, { type: 'line', data: { labels: <?=json_encode($salesChartData['labels'])?>, datasets: [{ label: 'Sales (KES)', data: <?=json_encode($salesChartData['values'])?>, borderColor: '#2D6A4F', backgroundColor: gradient, borderWidth: 3, pointBackgroundColor: '#2D6A4F', pointBorderColor: '#fff', pointBorderWidth: 2, pointRadius: 5, tension: 0.35, fill: true }] }, options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false }, tooltip: { backgroundColor: '#1B4332', padding: 12, cornerRadius: 10, displayColors: false } }, scales: { y: { beginAtZero: true, grid: { color: 'rgba(45,106,79,0.06)' }, ticks: { color: '#6B9080', callback: v => v >= 1000 ? (v/1000).toFixed(0) + 'K' : v } }, x: { grid: { display: false }, ticks: { color: '#6B9080' } } } } }); })();
 (function initLiveWeather() { const card = document.getElementById('weatherCard'); if (!card) return; function fetchWeather(lat, lng) { const county = card.dataset.county || ''; fetch('get_weather.php?lat=' + lat + '&lng=' + lng + '&county=' + encodeURIComponent(county)).then(r => r.json()).then(d => { if (d.error) throw new Error(d.error); const t = document.getElementById('weatherTemp'); if (t) t.textContent = d.temp + '°C'; const de = document.getElementById('weatherDesc'); if (de) de.innerHTML = '<i class="fas fa-cloud-sun"></i> ' + d.desc; const h = document.getElementById('weatherHumidity'); if (h) h.textContent = d.humidity; const w = document.getElementById('weatherWind'); if (w) w.textContent = d.wind; }).catch(() => {}); } if (navigator.geolocation) navigator.geolocation.getCurrentPosition(pos => fetchWeather(pos.coords.latitude.toFixed(4), pos.coords.longitude.toFixed(4)), () => {}, { enableHighAccuracy: true, timeout: 8000, maximumAge: 300000 }); })();
 <?php endif; ?>
+
+/* ============================================================
+   STK PAYMENT POLLING ENGINE
+   ============================================================ */
+let stkPollInterval = null;
+let stkTimerInterval = null;
+
+function startPaymentPolling(type, checkoutId, phone, amount) {
+    const suffix = type === 'cart' ? 'cart' : 'single';
+    
+    // 1. Setup UI
+    document.getElementById(suffix + 'WaitPhone').textContent = phone;
+    document.getElementById(suffix + 'WaitAmount').textContent = 'KES ' + Number(amount).toLocaleString();
+    
+    if (type === 'single') {
+        document.getElementById('stkPurchaseForm').style.display = 'none';
+        document.getElementById('cardPurchaseForm').style.display = 'none';
+        document.getElementById('paymentMethodPrompt').style.display = 'none';
+        document.querySelector('#stkCheckoutModal .stk-modal-body > div[style*="border-bottom"]').style.display = 'none';
+    } else {
+        document.getElementById('cartCheckoutForm').style.display = 'none';
+    }
+    document.getElementById(suffix + 'StkWaitPanel').classList.add('show');
+
+    // 2. Start Countdown
+    let timeLeft = 90;
+    const timerEl = document.getElementById(suffix + 'WaitTimer');
+    clearInterval(stkTimerInterval);
+    
+    stkTimerInterval = setInterval(() => {
+        timeLeft--;
+        if (timeLeft <= 0) {
+            clearInterval(stkTimerInterval);
+            timerEl.textContent = "Time expired";
+            timerEl.style.color = "#6B7280";
+            timerEl.style.background = "#F3F4F6";
+            clearInterval(stkPollInterval);
+            showToast('⏱ Timeout', 'The M-Pesa prompt expired. Please try again.');
+            setTimeout(() => cancelStkWait(type), 3000);
+        } else {
+            timerEl.textContent = timeLeft + " seconds remaining";
+        }
+    }, 1000);
+
+    // 3. Poll Server every 3 seconds
+    clearInterval(stkPollInterval);
+    stkPollInterval = setInterval(() => {
+        fetch('mpesa_status.php?checkout=' + encodeURIComponent(checkoutId))
+        .then(r => r.json())
+        .then(data => {
+            if (data.status === 'paid') {
+                // SUCCESS!
+                clearInterval(stkPollInterval);
+                clearInterval(stkTimerInterval);
+                document.getElementById(suffix + 'StkWaitPanel').classList.remove('show');
+                document.getElementById(suffix + 'StkSuccessPanel').classList.add('show');
+                
+                if (type === 'cart') {
+                    fetch('dashboard.php', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'XMLHttpRequest' },
+                        body: 'action=clear_cart&csrf_token=<?=$csrf_token?>'
+                    });
+                }
+            } else if (data.status === 'failed') {
+                // FAILED
+                clearInterval(stkPollInterval);
+                clearInterval(stkTimerInterval);
+                showToast('❌ Payment Failed', data.reason || 'The transaction was declined.');
+                cancelStkWait(type);
+            }
+        }).catch(() => {}); 
+    }, 3000);
+}
+
+function cancelStkWait(type) {
+    clearInterval(stkPollInterval);
+    clearInterval(stkTimerInterval);
+    const suffix = type === 'cart' ? 'cart' : 'single';
+    
+    document.getElementById(suffix + 'StkWaitPanel').classList.remove('show');
+    
+    if (type === 'single') {
+        document.getElementById('stkPurchaseForm').style.display = 'block';
+        document.getElementById('paymentMethodPrompt').style.display = 'block';
+        document.querySelector('#stkCheckoutModal .stk-modal-body > div[style*="border-bottom"]').style.display = 'flex';
+    } else {
+        document.getElementById('cartCheckoutForm').style.display = 'block';
+    }
+}
 </script>
 </body>
 </html>
