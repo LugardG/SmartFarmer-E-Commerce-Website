@@ -1,0 +1,30 @@
+# === SECRETS — NEVER COMMIT ===
+config_payments.php
+!config_payments.example.php
+.env
+.env.*
+!.env.example
+
+# === LOGS ===
+logs/
+*.log
+
+# === UPLOADS ===
+uploads/*
+!uploads/.gitkeep
+!uploads/products/
+uploads/products/*
+!uploads/products/.gitkeep
+
+# === IDE / OS ===
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# === DEPENDENCIES ===
+/vendor/
+composer.lock

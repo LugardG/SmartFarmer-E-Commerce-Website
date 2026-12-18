@@ -1,0 +1,48 @@
+# Enable rewrite engine
+RewriteEngine On
+
+# Force HTTPS (uncomment in production)
+# RewriteCond %{HTTPS} off
+# RewriteRule ^(.*)$ https://%{HTTP_HOST}/$1 [R=301,L]
+
+# Clean URLs
+RewriteRule ^$ index.php?page=home [L]
+RewriteRule ^home$ index.php?page=home [L]
+RewriteRule ^signup$ index.php?page=signup [L]
+RewriteRule ^login$ index.php?page=login [L]
+RewriteRule ^dashboard$ index.php?page=dashboard [L]
+RewriteRule ^marketplace$ index.php?page=marketplace [L]
+RewriteRule ^advice$ index.php?page=advice [L]
+RewriteRule ^profile$ index.php?page=profile [L]
+
+# Security headers
+<IfModule mod_headers.c>
+    Header set X-Content-Type-Options "nosniff"
+    Header set X-Frame-Options "DENY"
+    Header set X-XSS-Protection "1; mode=block"
+    Header set Referrer-Policy "strict-origin-when-cross-origin"
+</IfModule>
+
+# Prevent directory listing
+Options -Indexes
+
+# Protect sensitive files
+<FilesMatch "\.(json|db|log|ini)$">
+    Order allow,deny
+    Deny from all
+</FilesMatch>
+
+# Compress files
+<IfModule mod_deflate.c>
+    AddOutputFilterByType DEFLATE text/html text/css text/javascript application/javascript application/json
+</IfModule>
+
+# Cache static files
+<IfModule mod_expires.c>
+    ExpiresActive On
+    ExpiresByType text/css "access plus 1 month"
+    ExpiresByType text/javascript "access plus 1 month"
+    ExpiresByType application/javascript "access plus 1 month"
+    ExpiresByType image/jpeg "access plus 1 year"
+    ExpiresByType image/png "access plus 1 year"
+</IfModule>
